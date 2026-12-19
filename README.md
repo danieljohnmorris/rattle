@@ -11,6 +11,19 @@ Research preview. Not maintained and not accepting contributions.
 > ![Town scene rendered natively on Apple Silicon by Rattle's 21-crate ray tracer](rattle/bootstrap/macos/assets/town.png)
 > *Anthropic's 21-crate SIMD + BVH + multi-threaded Rattle Ray Tracer (`town`), compiled natively on Apple Silicon in 8s (zero C compiler / LLVM / `ld` / `codesign`) and rendered at 976% CPU.*
 
+> [!NOTE]
+> **ARM64 Linux Port (`aarch64-linux` / `arm64-linux`)**: Adds a zero-dependency, static-PIE ELF64 backend for ARM64 Linux (`--target aarch64-linux`, alias `arm64-linux`) targeting Raspberry Pi (Zero 2 W through Pi 5 via ARMv8.0-A LL/SC atomics), ARM64 cloud servers, and Android `arm64-v8a`. Emits strict W^X 64 KiB-aligned static-PIE executables with direct `svc #0` Linux syscalls (zero external linker, zero libc, zero `PT_INTERP`), supporting both `build` and `AnTT` formal verification (`verdict`) while preserving `--target arm64-macos` and `--target x86_64-linux`.
+>
+> ```bash
+> # Cross-compile a static-PIE ARM64 Linux binary from Apple Silicon:
+> ./rattle/bootstrap/macos/rattle-macos build rattle/tests/programs/hello/src/main.rt -o /tmp/hello_arm64 --target aarch64-linux
+>
+> # Formally prove & compile via AnTT to a static-PIE ARM64 Linux binary:
+> ./rattle/bootstrap/macos/rattle-macos prove rattle/bootstrap/macos/tests/proved_demo/proved_demo.rt -o /tmp/proved_arm64 --target aarch64-linux
+> ```
+>
+> See [**`docs/aarch64-linux-report.md`**](docs/aarch64-linux-report.md) for architecture, verified Linux `aarch64` ABI mappings, `FROM scratch` Docker / `cortex-a53` QEMU gate results, and Phase 2 roadmap.
+
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
