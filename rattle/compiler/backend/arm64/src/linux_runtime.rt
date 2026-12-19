@@ -539,6 +539,64 @@ fn emit_stat_epilogue(b: &mut CodeBuf, nr: u32) {
     b.emit(RET);
 }
 
+/// Most events one `epoll_wait` hands over. The kernel keeps the rest ready for the next call.
+const EPOLL_MAX_EVENTS: u32 = 128;
+/// Saved X19/X20, then `EPOLL_MAX_EVENTS` aarch64 events of 16 bytes.
+const EPOLL_WAIT_FRAME: u32 = 2064;
+
+/// `epoll_ctl` with an event: widen Rattle `std`'s packed 12-byte x86-64 `struct epoll_event`
+/// (data at 4) at `X3` to the 16-byte aarch64 one (data at 8).
+fn emit_epoll_ctl_with_event(b: &mut CodeBuf) {
+    let no_event = b.new_label();
+    b.cbz(X3, no_event);
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(ldr_uoff(Width::B32, X9, X3, 0));
+    b.emit(str_uoff(Width::B64, X9, SP, 0));
+    b.emit(ldur(Width::B64, X9, X3, 4));
+    b.emit(str_uoff(Width::B64, X9, SP, 1));
+    b.emit(mov_sp(X3, SP));
+    emit_svc(b, SYS_EPOLL_CTL);
+    b.emit(add_imm(SP, SP, 16));
+    b.emit(RET);
+    b.bind(no_event);
+    emit_svc(b, SYS_EPOLL_CTL);
+    b.emit(RET);
+}
+
+/// `epoll_pwait`/`epoll_pwait2`: the kernel writes 16-byte events, but the caller's buffer at `X1`
+/// holds `X2` packed events of 12 bytes. Receive them on the stack and pack them into the buffer.
+fn emit_epoll_wait(b: &mut CodeBuf, nr: u32) {
+    let copy_loop = b.new_label();
+    let done = b.new_label();
+    b.emit(sub_imm(SP, SP, EPOLL_WAIT_FRAME));
+    b.emit(stp_off(X19, X20, SP, 0));
+    b.emit(mov_reg(X19, X1));
+    // Signed, so that the kernel still refuses a negative count
+    b.emit(sxt(Width::B32, X2, X2));
+    b.emit(movz(X9, EPOLL_MAX_EVENTS, 0));
+    b.emit(cmp_reg(X2, X9));
+    b.emit(csel(X2, X9, X2, Cond::Gt));
+    b.emit(add_imm(X1, SP, 16));
+    emit_svc(b, nr);
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Le, done);
+    b.emit(mov_reg(X9, X0)); // events left
+    b.emit(add_imm(X10, SP, 16));
+    b.bind(copy_loop);
+    b.emit(ldr_uoff(Width::B32, X11, X10, 0));
+    b.emit(str_uoff(Width::B32, X11, X19, 0));
+    b.emit(ldr_uoff(Width::B64, X11, X10, 1));
+    b.emit(stur(Width::B64, X11, X19, 4));
+    b.emit(add_imm(X10, X10, 16));
+    b.emit(add_imm(X19, X19, 12));
+    b.emit(sub_imm(X9, X9, 1));
+    b.cbnz(X9, copy_loop);
+    b.bind(done);
+    b.emit(ldp_off(X19, X20, SP, 0));
+    b.emit(add_imm(SP, SP, EPOLL_WAIT_FRAME));
+    b.emit(RET);
+}
+
 fn lookup_direct_syscall(name: &str) -> Option<u32> {
     if name.starts_with("setsockopt_") {
         return Some(SYS_SETSOCKOPT);
@@ -593,9 +651,7 @@ fn lookup_direct_syscall(name: &str) -> Option<u32> {
         "pipe2" => Some(SYS_PIPE2),
         "eventfd2" => Some(SYS_EVENTFD2),
         "epoll_create1" => Some(SYS_EPOLL_CREATE1),
-        "epoll_ctl_add" | "epoll_ctl_del" | "epoll_ctl_mod" => Some(SYS_EPOLL_CTL),
-        "epoll_pwait" => Some(SYS_EPOLL_PWAIT),
-        "epoll_pwait2" => Some(SYS_EPOLL_PWAIT2),
+        "epoll_ctl_del" => Some(SYS_EPOLL_CTL), // takes no event
         "inotify_init1" => Some(SYS_INOTIFY_INIT1),
         "inotify_add_watch" => Some(SYS_INOTIFY_ADD_WATCH),
         "inotify_rm_watch" => Some(SYS_INOTIFY_RM_WATCH),
@@ -946,9 +1002,12 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
         "epoll_wait" => {
             b.emit(movz(X4, 0, 0));
             b.emit(movz(X5, 8, 0));
-            emit_svc(&mut b, SYS_EPOLL_PWAIT);
-            b.emit(RET);
+            emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT);
         }
+        // ---- epoll: 12-byte x86_64 <-> 16-byte aarch64 `struct epoll_event`
+        "epoll_pwait" => emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT),
+        "epoll_pwait2" => emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT2),
+        "epoll_ctl_add" | "epoll_ctl_mod" => emit_epoll_ctl_with_event(&mut b),
         "eventfd" => {
             b.emit(movz(X1, 0, 0));
             emit_svc(&mut b, SYS_EVENTFD2);

@@ -315,6 +315,79 @@ fn check_fs_stat_dir_and_legacy_syscalls() -> Result<(), u8> {
     Ok(())
 }
 
+/// `std` lays out `struct epoll_event` as x86-64 does (12 bytes, data at 4); aarch64 uses 16 bytes, data at 8.
+#[unconfined]
+fn check_epoll_event_layout() -> Result<(), u8> {
+    let ep = linux::epoll_create1(0);
+    if ep < 0 { return Err(101); }
+    let ep = ep as u32;
+
+    // Three eventfds, each registered for EPOLLIN with its own 64-bit data
+    let data: [u64; 3] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC];
+    let mut fds = [0u32; 3];
+    let mut i: usize = 0;
+    while i < 3 {
+        let fd = linux::eventfd2(1, 0); // readable from the start
+        if fd < 0 { return Err(102); }
+        fds[i] = fd as u32;
+        let mut event = [0u8; 12];
+        event[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+        event[4..12].copy_from_slice(&data[i].to_le_bytes());
+        if linux::epoll_ctl_add(ep, 1, fds[i], Some(&event)) != 0 { return Err(103); }
+        i += 1;
+    }
+
+    // Room for exactly 3 events; nothing past them may change
+    let mut buf = [0xA5u8; 64];
+    if linux::epoll_wait(ep, &mut buf[..36], 3, 1000) != 3 { return Err(104); }
+    let mut j: usize = 36;
+    while j < 64 {
+        if buf[j] != 0xA5 { return Err(105); }
+        j += 1;
+    }
+    let mut seen = [false; 3];
+    let mut k: usize = 0;
+    while k < 3 {
+        let at = k * 12;
+        let events = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        let got = u64::from_le_bytes([
+            buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7], buf[at + 8], buf[at + 9], buf[at + 10], buf[at + 11],
+        ]);
+        if events != 1 { return Err(106); }
+        let mut m: usize = 0;
+        while m < 3 {
+            if got == data[m] { seen[m] = true; }
+            m += 1;
+        }
+        k += 1;
+    }
+    if !seen[0] || !seen[1] || !seen[2] { return Err(107); }
+
+    // epoll_ctl_mod replaces the data, and epoll_ctl_del removes the rest
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&1u32.to_le_bytes());
+    event[4..12].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    if linux::epoll_ctl_mod(ep, 3, fds[0], Some(&event)) != 0 { return Err(108); }
+    if linux::epoll_ctl_del(ep, 2, fds[1]) != 0 { return Err(109); }
+    if linux::epoll_ctl_del(ep, 2, fds[2]) != 0 { return Err(110); }
+    // More room than one call hands over, so the clamped path runs too
+    let mut big = [0u8; 2400];
+    if linux::epoll_wait(ep, &mut big, 200, 1000) != 1 { return Err(111); }
+    if &big[0..12] != &event { return Err(112); }
+
+    // Nothing ready: a timeout gives 0
+    if linux::epoll_ctl_del(ep, 2, fds[0]) != 0 { return Err(113); }
+    if linux::epoll_wait(ep, &mut buf[..36], 3, 5) != 0 { return Err(114); }
+
+    let mut c: usize = 0;
+    while c < 3 {
+        let _ = unsafe { linux::close(fds[c]) };
+        c += 1;
+    }
+    let _ = unsafe { linux::close(ep) };
+    Ok(())
+}
+
 #[unconfined]
 fn check_tcp_loopback() -> Result<(), u8> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| 90u8)?;
@@ -377,6 +450,12 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let _ = writeln!(std::io::stdout(), "[PASS] stat/lstat/fstat + O_DIRECTORY + read_dir + pipe/dup2/poll/symlink + getrandom");
+
+    if let Err(code) = check_epoll_event_layout() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_epoll_event_layout code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] epoll_event 12 <-> 16 byte layout (epoll_ctl/epoll_wait)");
 
     if let Err(code) = check_tcp_loopback() {
         let _ = writeln!(std::io::stderr(), "FAIL check_tcp_loopback code={code}");

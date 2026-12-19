@@ -5,7 +5,7 @@ Complete, 100% native, **self-hosted Apple Silicon (`aarch64-apple-darwin`)** co
 Every ARM64 Mach-O binary emitted by `rattle` itself (`rattle build`, `rattle verdict`, `rattle arm64-link`, and Stages 2–4 of the compiler) is built and ad-hoc signed directly inside Rattle's own pure-Rattle backend — with **zero C compiler, zero system `ld`, and zero external `codesign` subprocesses**. External Xcode Command Line Tools (`install_name_tool` / `codesign`) are only needed once when building `libantt_facade.dylib` with Cargo (or when signing the initial Stage 0 AnTT bootstrap binary from scratch).
 
 > [!NOTE]
-> This is an unofficial Apple Silicon macOS port of [`anthropics/rattle`](https://github.com/anthropics/rattle) under the [Apache License 2.0](../../../LICENSE). Upstream `--target x86_64-linux` ELF cross-compilation remains intact. Unlike the upstream x86-64 Linux backend, the ARM64 Mach-O backend itself is not formally verified against a formal ARM64/Darwin processor model — AnTT formal proofs verify programs at the MIR/contract level.
+> This is an unofficial Apple Silicon macOS port of [`anthropics/rattle`](https://github.com/anthropics/rattle) under the [Apache License 2.0](../../../LICENSE). Upstream `--target x86_64-linux` ELF cross-compilation remains intact, and `--target aarch64-linux` builds static ARM64 Linux executables. Unlike the upstream x86-64 Linux backend, the ARM64 Mach-O backend itself is not formally verified against a formal ARM64/Darwin processor model — AnTT formal proofs verify programs at the MIR/contract level.
 
 ## Self-Hosted Fixed-Point Verification
 
@@ -15,9 +15,11 @@ Each stage compiles the next compiler binary natively on Apple Silicon. Stage 1 
 |---|---|---|---|---|
 | **Stage 1** | Stage 0 `RattleReference` + `RattleMacOS` (AnTT) → `build/stage1/bootstrap` (76 crates) | 122.0 MB | `7dfedd742438c84b6f7e68cabe3b29624cdf4fa10f5924a0080afb7502ca1ba3` | 0 stubs, native `arm64` Mach-O |
 | **Stage 2** | Stage 1 `bootstrap` → `build/stage2/rattle` (210 crates + `libantt_facade.dylib`) | 95.3 MB | `7f712e869df34e2782a65775029be6463eb6442f3272a226f3ab23e32a8d4d1a` | First full self-signed `rattle` |
-| **Stage 3** | Stage 2 `rattle` → `build/stage3/rattle` (210 crates, ~2.6 min) | 95,338,768 B | `084017fc1e5c87c19351e3e79c95669f11987b1a31a81849a353a17da7d2ddb6` | `codesign -v -v` valid, `LC_UUID` embedded |
-| **Stage 4** | Stage 3 `rattle` → `build/stage4/rattle` (210 crates, ~2.6 min) | 95,338,768 B | `084017fc1e5c87c19351e3e79c95669f11987b1a31a81849a353a17da7d2ddb6` | **Byte-for-byte identical to Stage 3 (`cmp` = 0)** |
-| **Installed** | `build/rattle` + `build/libantt_facade.dylib` | 95.3 MB + 58.5 MB | `084017fc...` / `6cb1bdf3...` | Links only `/usr/lib/libSystem.B.dylib`, `/usr/lib/libiconv.2.dylib` & `@loader_path/libantt_facade.dylib` |
+| **Stage 3** | Stage 2 `rattle` → `build/stage3/rattle` (210 crates, ~2.6 min) | 95,437,264 B | `8120e3d435345177640919ea62023dc280eb272989c90670334554b7c14248ad` | `codesign -v -v` valid, `LC_UUID` embedded |
+| **Stage 4** | Stage 3 `rattle` → `build/stage4/rattle` (210 crates, ~2.6 min) | 95,437,264 B | `8120e3d435345177640919ea62023dc280eb272989c90670334554b7c14248ad` | **Byte-for-byte identical to Stage 3 (`cmp` = 0)** |
+| **Installed** | `build/rattle` + `build/libantt_facade.dylib` | 95.4 MB + 58.5 MB | `8120e3d4...` / `6cb1bdf3...` | Links only `/usr/lib/libSystem.B.dylib`, `/usr/lib/libiconv.2.dylib` & `@loader_path/libantt_facade.dylib` |
+
+The Stage 1 and Stage 2 hashes are from the v0.1.0 bootstrap. For v0.1.2, Stage 3 was built with the v0.1.1 release. Starting from the Stage 2 binary above instead takes one more round and reaches the same v0.1.2 binary.
 
 ## Showcase: Native Apple Silicon Ray Tracer (`examples/ray_tracer`)
 
@@ -67,6 +69,7 @@ Anthropic's 21-crate physically-based path tracer (8-lane SIMD packets, BVH tree
 | Component | Status | Details |
 |---|---|---|
 | **Self-Hosted Compiler (`build/rattle`)** | Native `arm64` | Full 210-crate Rattle CLI (`build`, `interface`, `codegen-interface`, `mir`, `shims`, `interpret`, `logic`, `contracts`, `theorem`, `typing`, `verdict`, `arm64-link`). Defaults to `--target arm64-macos` while preserving upstream `--target x86_64-linux` ELF cross-compilation. |
+| **ARM64 Linux Target (`--target aarch64-linux`)** | Cross-compiled | Static-PIE ELF with no libc, ARMv8.0-A baseline (Raspberry Pi, AWS Graviton), contributed by [Daniel Morris](https://github.com/danieljohnmorris). Foreign functions are not supported yet, and the compiler itself does not run on Linux. Details: [report](../../../docs/aarch64-linux-report.md). |
 | **Pure-Rattle ARM64 Mach-O Backend ([`compiler/backend/arm64/`](../../compiler/backend/arm64/))** | Native `arm64` | 10 `#![never_panics]` modules (`arm64.rt`, `buf.rt`, `data.rt`, `darwin.rt`, `emit.rt`, `lib.rt`, `macho.rt`, `ops.rt`, `runtime.rt`, `sha256.rt`): direct AArch64 ISA encoding, 8–128-bit & wide/carrying/saturating/atomic/SIMD/float ops, 78 `libSystem.B.dylib` imports, Darwin AAPCS64 FFI adapters, deterministic 16 KiB Mach-O + `LC_DYLD_CHAINED_FIXUPS` + `LC_UUID` + embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC \| CS_LINKER_SIGNED`). |
 | **Embedded AnTT Formal Prover (`build/libantt_facade.dylib`)** | Native `arm64` | Native `aarch64-apple-darwin` dynamic library exporting all 141 `_rattle_shim_*` symbols (`@loader_path/libantt_facade.dylib`). Checks all 42 formal AnTT logic libraries in ~5s, proves contracts/theorems in <1s, rejects false contracts with counterexamples, and emits formally verified signed Mach-O or ELF binaries via `verdict`. |
 | **Standalone AnTT & Aeneas `proved` Kernel (`antt/`)** | Native `arm64` | Patched [`artifact.rs`](../../../antt/crates/antt-elab/src/artifact.rs) (`LC_UUID` via `current_exe()`), [`raw.rs`](../../../antt/kernels/proved/store/src/raw.rs) (`MAP_PRIVATE \| MAP_ANON`, `MADV_FREE`), and [`lib.rs`](../../../antt/crates/antt-core/src/lib.rs). |
@@ -80,6 +83,7 @@ Anthropic's 21-crate physically-based path tracer (8-lane SIMD packets, BVH tree
 
 ```sh
 # Run full self-test (signature, native arm64 & x86_64-linux builds, formal AnTT theorem+verdict, Stage 0 proofs)
+# With a prebuilt release, the Stage 0 proofs step is skipped until you build `antt` with Cargo
 ./rattle/bootstrap/macos/rattle-macos self-test
 
 # Compile a Rattle program directly to a signed native arm64 Mach-O binary (zero C compiler/ld/codesign)
@@ -88,6 +92,9 @@ Anthropic's 21-crate physically-based path tracer (8-lane SIMD packets, BVH tree
 
 # Cross-compile from macOS to x86_64-linux static-PIE ELF
 ./rattle/bootstrap/macos/rattle-macos build rattle/tests/programs/operations/src/main.rt -o build/ops.elf --profile core --target x86_64-linux
+
+# Cross-compile from macOS to an ARM64 Linux static-PIE ELF (copy it to the Linux machine and run it there)
+./rattle/bootstrap/macos/rattle-macos build rattle/tests/programs/hello/src/main.rt -o build/hello-linux --target aarch64-linux
 
 # Formally prove a Rattle program with AnTT (`logic` -> `theorem` -> `verdict`) and emit a verified arm64 Mach-O
 ./rattle/bootstrap/macos/rattle-macos prove rattle/bootstrap/macos/tests/proved_demo/proved_demo.rt \
