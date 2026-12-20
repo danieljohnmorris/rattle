@@ -50,12 +50,7 @@ fn map_errno_one(b: &mut CodeBuf, darwin: u32, linux: u32) {
     b.bind(skip);
 }
 
-fn check_posix_error(b: &mut CodeBuf) {
-    let ok = b.new_label();
-    b.emit(cmn_imm(X0, 1));
-    b.b_cond(Cond::Ne, ok);
-    b.call_import(IMP_ERROR);
-    b.emit(ldr_uoff(Width::B32, X0, X0, 0));
+fn map_darwin_errno_x0(b: &mut CodeBuf) {
     map_errno_one(b, 35, 11);  // EAGAIN / EWOULDBLOCK
     map_errno_one(b, 36, 115); // EINPROGRESS
     map_errno_one(b, 37, 114); // EALREADY
@@ -74,6 +69,15 @@ fn check_posix_error(b: &mut CodeBuf) {
     map_errno_one(b, 77, 37);  // ENOLCK
     map_errno_one(b, 78, 38);  // ENOSYS
     map_errno_one(b, 102, 95); // EOPNOTSUPP
+}
+
+fn check_posix_error(b: &mut CodeBuf) {
+    let ok = b.new_label();
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, ok);
+    b.call_import(IMP_ERROR);
+    b.emit(ldr_uoff(Width::B32, X0, X0, 0));
+    map_darwin_errno_x0(b);
     b.emit(neg_reg(X0, X0));
     b.bind(ok);
 }
@@ -495,6 +499,380 @@ fn emit_translate_stat_buf(b: &mut CodeBuf) {
     b.emit(str_uoff(Width::B64, X9, X20, 13)); // st_ctime
     b.emit(ldr_uoff(Width::B64, X9, X19, 9));
     b.emit(str_uoff(Width::B64, X9, X20, 14)); // st_ctime_nsec
+}
+
+/// Shared body for Darwin `epoll_ctl_add` (`is_mod = false`) and `epoll_ctl_mod` (`is_mod = true`).
+/// On `MOD`, deletes both `EVFILT_READ` and `EVFILT_WRITE` with `EV_RECEIPT` first so that:
+/// - an unregistered fd returns `-ENOENT` without modifying the kqueue,
+/// - removed filters (e.g. `IN|OUT` -> `IN`) and stale `udata` are completely cleared, and
+/// - level <-> edge (`EV_CLEAR`) and `EPOLLONESHOT` (`EV_DISPATCH`) mode changes take effect.
+fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
+    let bad_ev = b.new_label();
+    let posix_err = b.new_label();
+    let no_et = b.new_label();
+    let no_oneshot = b.new_label();
+    let no_in = b.new_label();
+    let no_out = b.new_label();
+    let have_changes = b.new_label();
+    let done = b.new_label();
+
+    // [SP+0..64):   ch[2] (two 32-byte kevents)
+    // [SP+64..128): rcpt[2] (for MOD delete receipts)
+    // [SP+128..144): saved FP, LR
+    // [SP+144..160): saved X19 (kq), X20 (fd)
+    // [SP+160..176): saved X21 (event ptr), X22
+    b.emit(sub_imm(SP, SP, 176));
+    b.emit(stp_off(FP, LR, SP, 16));
+    b.emit(stp_off(X19, X20, SP, 18));
+    b.emit(stp_off(X21, X22, SP, 20));
+    b.emit(add_imm(FP, SP, 128));
+
+    b.cbz(X3, bad_ev);
+    b.emit(sxt(Width::B32, X19, X0)); // kq
+    b.emit(sxt(Width::B32, X20, X2)); // fd
+    b.emit(mov_reg(X21, X3));         // 12-byte packed Linux epoll_event
+
+    if is_mod {
+        let del_ok = b.new_label();
+        // ch[0]: EVFILT_READ (-1), EV_DELETE | EV_RECEIPT (0x42)
+        b.emit(movz(X10, 0x0042, 0));
+        b.emit(str_uoff(Width::B64, X20, SP, 0));
+        b.emit(movz(X9, 0xffff, 0));
+        b.emit(str_uoff(Width::B16, X9, SP, 4));
+        b.emit(str_uoff(Width::B16, X10, SP, 5));
+        b.emit(str_uoff(Width::B32, XZR, SP, 3));
+        b.emit(str_uoff(Width::B64, XZR, SP, 2));
+        b.emit(str_uoff(Width::B64, XZR, SP, 3));
+
+        // ch[1]: EVFILT_WRITE (-2), EV_DELETE | EV_RECEIPT (0x42)
+        b.emit(str_uoff(Width::B64, X20, SP, 4));
+        b.emit(movz(X9, 0xfffe, 0));
+        b.emit(str_uoff(Width::B16, X9, SP, 20));
+        b.emit(str_uoff(Width::B16, X10, SP, 21));
+        b.emit(str_uoff(Width::B32, XZR, SP, 11));
+        b.emit(str_uoff(Width::B64, XZR, SP, 6));
+        b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+        b.emit(mov_reg(X0, X19));
+        b.emit(mov_sp(X1, SP));
+        b.emit(movz(X2, 2, 0));
+        b.emit(add_imm(X3, SP, 64));
+        b.emit(movz(X4, 2, 0));
+        b.emit(movz(X5, 0, 0));
+        b.call_import(IMP_KEVENT);
+        b.emit(sxt(Width::B32, X0, X0));
+        b.emit(cmp_imm(X0, 0));
+        b.b_cond(Cond::Lt, posix_err);
+
+        // Require at least one of READ or WRITE to have been registered (receipt data == 0).
+        b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+        b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data
+        b.cbz(X9, del_ok);
+        b.cbz(X10, del_ok);
+
+        // Neither existed: prefer a non-ENOENT error (e.g. EBADF) if present, else ENOENT (2).
+        b.emit(cmp_imm(X9, 2));
+        b.emit(csel(X0, X10, X9, Cond::Eq));
+        map_darwin_errno_x0(b);
+        b.emit(neg_reg(X0, X0));
+        b.b(done);
+        b.bind(del_ok);
+    }
+
+    // Load Linux 12-byte packed epoll_event: events at +0 (u32), data at +4 (u64).
+    b.emit(ldr_uoff(Width::B32, X9, X21, 0));
+    b.emit(ldur(Width::B64, X10, X21, 4));
+
+    // kevent flags: EV_ADD (0x1) | EV_ENABLE (0x4), + EV_CLEAR (0x20) for EPOLLET (bit 31),
+    // + EV_DISPATCH (0x80) for EPOLLONESHOT (bit 30).
+    b.emit(movz(X11, 0x05, 0));
+    b.emit(lsr_imm(X12, X9, 31));
+    b.cbz(X12, no_et);
+    b.emit(add_imm(X11, X11, 0x20));
+    b.bind(no_et);
+    b.emit(movz(X12, 0x4000, 1));
+    b.emit(and_reg(X12, X9, X12));
+    b.cbz(X12, no_oneshot);
+    b.emit(add_imm(X11, X11, 0x80));
+    b.bind(no_oneshot);
+
+    b.emit(mov_sp(X13, SP)); // kevent write cursor
+    b.emit(movz(X14, 0, 0)); // nchanges
+
+    // EPOLLIN (0x1) | EPOLLRDHUP (0x2000) -> EVFILT_READ (-1 = 0xffff)
+    b.emit(movz(X15, 0x2001, 0));
+    b.emit(and_reg(X15, X9, X15));
+    b.cbz(X15, no_in);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xffff, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(str_uoff(Width::B16, X11, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(add_imm(X13, X13, 32));
+    b.emit(add_imm(X14, X14, 1));
+    b.bind(no_in);
+
+    // EPOLLOUT (0x4) -> EVFILT_WRITE (-2 = 0xfffe)
+    b.emit(movz(X15, 0x0004, 0));
+    b.emit(and_reg(X15, X9, X15));
+    b.cbz(X15, no_out);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xfffe, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(str_uoff(Width::B16, X11, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(add_imm(X13, X13, 32));
+    b.emit(add_imm(X14, X14, 1));
+    b.bind(no_out);
+
+    // If neither READ nor WRITE was requested (e.g. events == 0), keep the fd registered as a
+    // disabled EVFILT_READ knote so later MOD/DEL succeed and invalid kq/fd still return -EBADF.
+    b.cbnz(X14, have_changes);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xffff, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(movz(X15, 0x0009, 0)); // EV_ADD | EV_DISABLE
+    b.emit(str_uoff(Width::B16, X15, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(movz(X14, 1, 0));
+    b.bind(have_changes);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(mov_reg(X2, X14));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.bind(posix_err);
+    check_posix_error(b);
+    b.b(done);
+
+    b.bind(bad_ev);
+    b.emit(movn(X0, 13, 0)); // -14 (-EFAULT)
+
+    b.bind(done);
+    b.emit(ldp_off(X21, X22, SP, 20));
+    b.emit(ldp_off(X19, X20, SP, 18));
+    b.emit(ldp_off(FP, LR, SP, 16));
+    b.emit(add_imm(SP, SP, 176));
+    b.emit(RET);
+}
+
+/// Darwin `epoll_wait` / `epoll_pwait` backed by `_kevent`:
+/// - clamps `maxevents` to 64 (rejecting `<= 0` with `-EINVAL`),
+/// - coalesces simultaneous `EVFILT_READ` + `EVFILT_WRITE` events for the same fd into one
+///   12-byte packed Linux `epoll_event`,
+/// - avoids reporting `EPOLLHUP` on clean peer write-side shutdown (`EVFILT_READ` + `EV_EOF`
+///   with `fflags == 0` maps to `EPOLLIN | EPOLLRDHUP`, while `fflags != 0` sets `EPOLLERR |
+///   EPOLLHUP` and `EVFILT_WRITE` + `EV_EOF` sets `EPOLLHUP`), and
+/// - disables the sibling filter when `EV_DISPATCH` (`EPOLLONESHOT`) fires so an `IN|OUT`
+///   oneshot registration never fires a second time before `epoll_ctl_mod`.
+fn emit_kqueue_wait(b: &mut CodeBuf) {
+    let bad_ptr = b.new_label();
+    let bad_max = b.new_label();
+    let inf_timeout = b.new_label();
+    let do_kevent = b.new_label();
+    let on_err = b.new_label();
+    let pack_loop = b.new_label();
+    let chk_wr = b.new_label();
+    let chk_err = b.new_label();
+    let do_coalesce = b.new_label();
+    let coalesce_loop = b.new_label();
+    let merge_existing = b.new_label();
+    let append_new = b.new_label();
+    let chk_dispatch = b.new_label();
+    let next_kev = b.new_label();
+    let done = b.new_label();
+
+    // Stack frame = 2688 bytes (16-byte aligned, <= 4095):
+    // [SP+0..64):     saved FP, LR, X19..X24
+    // [SP+64..128):   timespec (16B) before kevent; disable_ch (32B) + disable_rcpt (32B) in loop
+    // [SP+128..640):  out_idents[64] (512B)
+    // [SP+640..2688): kev_buf[64] (2048B)
+    b.emit(sub_imm(SP, SP, 2688));
+    b.emit(stp_off(FP, LR, SP, 0));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(mov_sp(FP, SP));
+
+    b.cbz(X1, bad_ptr);
+    b.emit(sxt(Width::B32, X2, X2));
+    b.emit(cmp_imm(X2, 0));
+    b.b_cond(Cond::Le, bad_max);
+    b.emit(movz(X9, 64, 0));
+    b.emit(cmp_reg(X2, X9));
+    b.emit(csel(X2, X9, X2, Cond::Gt));
+
+    b.emit(mov_reg(X19, X1));         // caller's events_out (12B packed entries)
+    b.emit(sxt(Width::B32, X20, X0)); // kq
+    b.emit(mov_reg(X21, X2));         // clamped maxevents
+
+    // Convert timeout_ms (signed i32 in X3) -> NULL (if < 0) or timespec at SP+64.
+    b.emit(sxt(Width::B32, X3, X3));
+    b.emit(cmp_imm(X3, 0));
+    b.b_cond(Cond::Lt, inf_timeout);
+    b.emit(movz(X9, 1000, 0));
+    b.emit(udiv(X10, X3, X9));
+    b.emit(msub(X11, X10, X9, X3));
+    b.load_imm(X12, 1_000_000);
+    b.emit(mul(X11, X11, X12));
+    b.emit(str_uoff(Width::B64, X10, SP, 8)); // SP+64: tv_sec
+    b.emit(str_uoff(Width::B64, X11, SP, 9)); // SP+72: tv_nsec
+    b.emit(add_imm(X5, SP, 64));
+    b.b(do_kevent);
+    b.bind(inf_timeout);
+    b.emit(movz(X5, 0, 0));
+
+    b.bind(do_kevent);
+    b.emit(mov_reg(X0, X20));
+    b.emit(movz(X1, 0, 0));
+    b.emit(movz(X2, 0, 0));
+    b.emit(add_imm(X3, SP, 640));
+    b.emit(mov_reg(X4, X21));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, on_err);
+    b.b_cond(Cond::Eq, done);
+
+    b.emit(mov_reg(X21, X0));       // remaining kevents
+    b.emit(movz(X22, 0, 0));        // out_count
+    b.emit(add_imm(X23, SP, 640));  // cur kevent ptr
+    b.bind(pack_loop);
+    b.emit(ldr_uoff(Width::B64, X9, X23, 0));  // ident
+    b.emit(ldr_uoff(Width::B16, X10, X23, 4)); // filter
+    b.emit(ldr_uoff(Width::B16, X11, X23, 5)); // flags
+    b.emit(ldr_uoff(Width::B32, X12, X23, 3)); // fflags
+    b.emit(ldr_uoff(Width::B64, X13, X23, 3)); // udata
+    b.emit(movz(X14, 0, 0));                   // Linux epoll events mask
+
+    // EVFILT_READ (0xffff) -> EPOLLIN (0x1); on EV_EOF set EPOLLRDHUP (0x2000),
+    // and only set EPOLLERR | EPOLLHUP (0x18) when fflags != 0 (e.g. ECONNRESET).
+    b.emit(movz(X1, 0xffff, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.b_cond(Cond::Ne, chk_wr);
+    b.emit(add_imm(X14, X14, 1));
+    b.emit(movz(X1, 0x8000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, chk_err);
+    b.emit(movz(X1, 0x2000, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.cbz(X12, chk_err);
+    b.emit(movz(X1, 0x0018, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.b(chk_err);
+
+    // EVFILT_WRITE (0xfffe) -> EPOLLOUT (0x4); on EV_EOF set EPOLLHUP (0x10),
+    // plus EPOLLERR (0x8) when fflags != 0.
+    b.bind(chk_wr);
+    b.emit(movz(X1, 0xfffe, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.b_cond(Cond::Ne, chk_err);
+    b.emit(add_imm(X14, X14, 4));
+    b.emit(movz(X1, 0x8000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, chk_err);
+    b.emit(movz(X1, 0x0010, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.cbz(X12, chk_err);
+    b.emit(movz(X1, 0x0008, 0));
+    b.emit(orr_reg(X14, X14, X1));
+
+    // EV_ERROR (0x4000) -> EPOLLERR (0x8)
+    b.bind(chk_err);
+    b.emit(movz(X1, 0x4000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, do_coalesce);
+    b.emit(movz(X1, 0x0008, 0));
+    b.emit(orr_reg(X14, X14, X1));
+
+    // Coalesce READ + WRITE events for the same fd into one epoll_event.
+    b.bind(do_coalesce);
+    b.emit(movz(X15, 0, 0));
+    b.emit(add_imm(X16, SP, 128)); // &out_idents[0]
+    b.emit(mov_reg(X17, X19));     // &events_out[0]
+    b.bind(coalesce_loop);
+    b.emit(cmp_reg(X15, X22));
+    b.b_cond(Cond::Hs, append_new);
+    b.emit(ldr_uoff(Width::B64, X1, X16, 0));
+    b.emit(cmp_reg(X1, X9));
+    b.b_cond(Cond::Eq, merge_existing);
+    b.emit(add_imm(X15, X15, 1));
+    b.emit(add_imm(X16, X16, 8));
+    b.emit(add_imm(X17, X17, 12));
+    b.b(coalesce_loop);
+
+    b.bind(merge_existing);
+    b.emit(ldr_uoff(Width::B32, X1, X17, 0));
+    b.emit(orr_reg(X1, X1, X14));
+    b.emit(str_uoff(Width::B32, X1, X17, 0));
+    b.b(chk_dispatch);
+
+    b.bind(append_new);
+    b.emit(str_uoff(Width::B64, X9, X16, 0));
+    b.emit(str_uoff(Width::B32, X14, X17, 0));
+    b.emit(stur(Width::B64, X13, X17, 4));
+    b.emit(add_imm(X22, X22, 1));
+
+    // When EPOLLONESHOT (EV_DISPATCH = 0x80) fires, disable the sibling filter as well.
+    b.bind(chk_dispatch);
+    b.emit(movz(X1, 0x0080, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, next_kev);
+    b.emit(movz(X1, 0xffff, 0));
+    b.emit(movz(X14, 0xfffe, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.emit(csel(X14, X14, X1, Cond::Eq)); // sibling filter
+    b.emit(str_uoff(Width::B64, X9, SP, 8));        // SP+64: ident
+    b.emit(str_uoff(Width::B16, X14, SP, 36));      // SP+72: filter
+    b.emit(movz(X1, 0x0048, 0));                    // EV_DISABLE | EV_RECEIPT
+    b.emit(str_uoff(Width::B16, X1, SP, 37));       // SP+74: flags
+    b.emit(str_uoff(Width::B32, XZR, SP, 19));      // SP+76: fflags
+    b.emit(str_uoff(Width::B64, XZR, SP, 10));      // SP+80: data
+    b.emit(str_uoff(Width::B64, XZR, SP, 11));      // SP+88: udata
+    b.emit(mov_reg(X0, X20));
+    b.emit(add_imm(X1, SP, 64));
+    b.emit(movz(X2, 1, 0));
+    b.emit(add_imm(X3, SP, 96));
+    b.emit(movz(X4, 1, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+
+    b.bind(next_kev);
+    b.emit(add_imm(X23, X23, 32));
+    b.emit(sub_imm(X21, X21, 1));
+    b.cbnz(X21, pack_loop);
+
+    b.emit(mov_reg(X0, X22));
+    b.b(done);
+
+    b.bind(on_err);
+    check_posix_error(b);
+    b.b(done);
+
+    b.bind(bad_ptr);
+    b.emit(movn(X0, 13, 0)); // -14 (-EFAULT)
+    b.b(done);
+
+    b.bind(bad_max);
+    b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+
+    b.bind(done);
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_off(FP, LR, SP, 0));
+    b.emit(add_imm(SP, SP, 2688));
+    b.emit(RET);
 }
 
 pub fn emit_syscall(name: &str) -> CodeBuf {
@@ -1079,6 +1457,209 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
             b.call_import(IMP_SETSOCKOPT);
             check_posix_error(&mut b);
             b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Kqueue => {
+            let bad = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Le, bad);
+            b.call_import(IMP_KQUEUE);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.b(done);
+            b.bind(bad);
+            b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Kqueue1 => {
+            let bad = b.new_label();
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 48));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(stp_off(X19, X20, SP, 4));
+            b.emit(add_imm(FP, SP, 16));
+            b.emit(uxt(Width::B32, X19, X0)); // Linux epoll_create1 flags
+            // Only EPOLL_CLOEXEC (0x80000) is valid.
+            b.load_imm(X9, !0x8_0000u64);
+            b.emit(and_reg(X9, X19, X9));
+            b.cbnz(X9, bad);
+            b.call_import(IMP_KQUEUE);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_err);
+            b.emit(mov_reg(X20, X0));
+            b.cbz(X19, done);
+            b.emit(movz(X9, 1, 0)); // FD_CLOEXEC
+            b.emit(str_uoff(Width::B64, X9, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X20));
+            b.emit(movz(X1, 2, 0)); // F_SETFD
+            b.call_import(IMP_FCNTL);
+            b.emit(mov_reg(X0, X20));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.b(done);
+            b.bind(bad);
+            b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 4));
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 48));
+            b.emit(RET);
+        }
+        CallKind::KqueueCtlAdd => {
+            emit_kqueue_ctl_add_or_mod(&mut b, false);
+        }
+        CallKind::KqueueCtlMod => {
+            emit_kqueue_ctl_add_or_mod(&mut b, true);
+        }
+        CallKind::KqueueCtlDel => {
+            let on_kevent_err = b.new_label();
+            let del_ok = b.new_label();
+            let done = b.new_label();
+            // [SP+0..64): ch[2] (EV_DELETE | EV_RECEIPT for READ and WRITE)
+            // [SP+64..128): rcpt[2]
+            // [SP+128..144): saved FP, LR
+            b.emit(sub_imm(SP, SP, 144));
+            b.emit(stp_off(FP, LR, SP, 16));
+            b.emit(add_imm(FP, SP, 128));
+            b.emit(sxt(Width::B32, X0, X0)); // kq
+            b.emit(sxt(Width::B32, X2, X2)); // fd
+
+            // ch[0]: EVFILT_READ (-1), EV_DELETE | EV_RECEIPT (0x42)
+            b.emit(movz(X10, 0x0042, 0));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.emit(movz(X9, 0xffff, 0));
+            b.emit(str_uoff(Width::B16, X9, SP, 4));
+            b.emit(str_uoff(Width::B16, X10, SP, 5));
+            b.emit(str_uoff(Width::B32, XZR, SP, 3));
+            b.emit(str_uoff(Width::B64, XZR, SP, 2));
+            b.emit(str_uoff(Width::B64, XZR, SP, 3));
+
+            // ch[1]: EVFILT_WRITE (-2), EV_DELETE | EV_RECEIPT (0x42)
+            b.emit(str_uoff(Width::B64, X2, SP, 4));
+            b.emit(movz(X9, 0xfffe, 0));
+            b.emit(str_uoff(Width::B16, X9, SP, 20));
+            b.emit(str_uoff(Width::B16, X10, SP, 21));
+            b.emit(str_uoff(Width::B32, XZR, SP, 11));
+            b.emit(str_uoff(Width::B64, XZR, SP, 6));
+            b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+            b.emit(mov_sp(X1, SP));
+            b.emit(movz(X2, 2, 0));
+            b.emit(add_imm(X3, SP, 64));
+            b.emit(movz(X4, 2, 0));
+            b.emit(movz(X5, 0, 0));
+            b.call_import(IMP_KEVENT);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_kevent_err);
+
+            // Succeed if either READ or WRITE existed (receipt data == 0).
+            b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+            b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data
+            b.cbz(X9, del_ok);
+            b.cbz(X10, del_ok);
+
+            // Neither existed: prefer a non-ENOENT error (e.g. EBADF) if present, else ENOENT (2).
+            b.emit(cmp_imm(X9, 2));
+            b.emit(csel(X0, X10, X9, Cond::Eq));
+            map_darwin_errno_x0(&mut b);
+            b.emit(neg_reg(X0, X0));
+            b.b(done);
+
+            b.bind(del_ok);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+
+            b.bind(on_kevent_err);
+            check_posix_error(&mut b);
+
+            b.bind(done);
+            b.emit(ldp_off(FP, LR, SP, 16));
+            b.emit(add_imm(SP, SP, 144));
+            b.emit(RET);
+        }
+        CallKind::KqueueWait => {
+            emit_kqueue_wait(&mut b);
+        }
+        CallKind::IoctlFionbio => {
+            // Apple Silicon variadic ABI: 3rd arg (`int *on` in X2) passed at [SP].
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(add_imm(FP, SP, 16));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.emit(movz(X1, 0x667e, 0));
+            b.emit(movk(X1, 0x8004, 1)); // Darwin FIONBIO = 0x8004667e
+            b.call_import(IMP_IOCTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::FcntlGetfl => {
+            let err = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(movz(X1, 3, 0)); // F_GETFL
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, err);
+            // Translate Darwin file status flags cleanly to Linux bits without leaking Darwin bits.
+            b.emit(mov_reg(X9, X0));
+            b.emit(movz(X11, 3, 0));
+            b.emit(and_reg(X10, X9, X11));        // O_ACCMODE
+            map_flag(&mut b, 0x4, 0x800);         // O_NONBLOCK
+            map_flag(&mut b, 0x8, 0x400);         // O_APPEND
+            map_flag(&mut b, 0x40, 0x2000);       // O_ASYNC
+            map_flag(&mut b, 0x80, 0x10_1000);    // O_SYNC
+            map_flag(&mut b, 0x40_0000, 0x1000);  // O_DSYNC
+            b.emit(mov_reg(X0, X10));
+            b.b(done);
+            b.bind(err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::FcntlSetfl => {
+            let no_dsync_only = b.new_label();
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(add_imm(FP, SP, 16));
+            // Translate Linux file status flags to Darwin bits.
+            b.emit(mov_reg(X9, X2));
+            b.emit(movz(X10, 0, 0));
+            map_flag(&mut b, 0x800, 0x4);         // O_NONBLOCK
+            map_flag(&mut b, 0x400, 0x8);         // O_APPEND
+            map_flag(&mut b, 0x2000, 0x40);       // O_ASYNC
+            map_flag(&mut b, 0x10_0000, 0x80);    // O_SYNC
+            // Only set Darwin O_DSYNC when Linux O_DSYNC (0x1000) is set without O_SYNC (0x100000).
+            b.load_imm(X11, 0x10_1000);
+            b.emit(and_reg(X11, X9, X11));
+            b.load_imm(X12, 0x1000);
+            b.emit(cmp_reg(X11, X12));
+            b.b_cond(Cond::Ne, no_dsync_only);
+            b.load_imm(X12, 0x40_0000);
+            b.emit(orr_reg(X10, X10, X12));
+            b.bind(no_dsync_only);
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(movz(X1, 4, 0)); // F_SETFL
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
             b.emit(RET);
         }
         CallKind::Enosys => {
