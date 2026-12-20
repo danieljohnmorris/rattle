@@ -1410,6 +1410,7 @@ impl Arm64Incremental {
                             &self.foreign_adapter_ids,
                             armv80_atomics,
                             short_branches,
+                            false,
                         )?;
                         let code = translate_code_buf(
                             &buf,
@@ -2076,6 +2077,11 @@ impl Arm64Incremental {
                                         patch_off.wrapping_add(4),
                                         movk(rd, ((val >> 16) & 0xFFFF) as u32, 1),
                                     );
+                                }
+                                FixupKind::AdrpAdd { .. } | FixupKind::CallExt => {
+                                    return Err(String::from(
+                                        "arm64: unexpected relocatable fixup in incremental executable",
+                                    ));
                                 }
                             }
                         }

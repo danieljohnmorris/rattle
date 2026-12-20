@@ -1486,6 +1486,17 @@ pub fn emit_foreign_adapter(
     got_slot: u32,
     is_linux: bool,
 ) -> Result<CodeBuf, String> {
+    emit_foreign_adapter_with_reloc(crossing, types, got_slot, is_linux, false)
+}
+
+#[partial]
+pub fn emit_foreign_adapter_with_reloc(
+    crossing: &Crossing,
+    types: &mut Types<'_>,
+    got_slot: u32,
+    is_linux: bool,
+    relocatable: bool,
+) -> Result<CodeBuf, String> {
     let header = crossing.header().get();
     let mut g_args = Vec::new();
     let mut g: u32 = 0;
@@ -1737,6 +1748,7 @@ pub fn emit_foreign_adapter(
     let total_frame = 64u64.wrapping_add(c_stack_frame).wrapping_add(copy_frame);
 
     let mut b = CodeBuf::new();
+    b.relocatable = relocatable;
     // Prologue: save FP/LR, spill X8 (RES_REG) at [FP-8], incoming X0..X5 at [FP-16..-56]
     b.emit(stp_pre(FP, LR, SP, -2));
     b.emit(mov_sp(FP, SP));
@@ -1852,6 +1864,612 @@ pub fn emit_foreign_adapter(
     }
 
     // 5. Epilogue
+    b.emit(mov_sp(SP, FP));
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    Ok(b)
+}
+
+// ---- Shared Library Initialization (`RT_LIB_INIT`) & C-to-Rattle AAPCS64 Entry Trampolines
+
+/// Initialize `BASE_REG` for a shared library (`.so` on Linux, `.dylib` on macOS).
+///
+/// On Linux `.so`, `ld-linux-aarch64.so.1` already applies all `R_AARCH64_RELATIVE` entries
+/// in `.rela.dyn` at load time, so this only computes `BASE_REG = adr(0) - MARKER_LIB_INIT_OFF`.
+/// On macOS `.dylib`, when static pointer relocations are present, this also performs a
+/// thread-safe once-only relocation pass over `[PointersStart .. PointersEnd)` guarded by
+/// `RT_LIB_INIT_STATE` (`0 = uninit`, `1 = running`, `2 = done`).
+pub fn emit_lib_init(is_linux: bool, has_pointers: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+
+    // Word 0 MUST sit at image offset MARKER_LIB_INIT_OFF.
+    b.emit(adr(BASE_REG, 0));
+    b.load_item_offset(X9, rt_key(MARKER_LIB_INIT_OFF), 0);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+
+    if !is_linux && has_pointers {
+        let retry = b.new_label();
+        let spin = b.new_label();
+        let done_clrex = b.new_label();
+        let reloc_loop = b.new_label();
+        let reloc_done = b.new_label();
+        let done = b.new_label();
+
+        b.load_item_addr(X9, rt_key(RT_LIB_INIT_STATE), 0);
+        b.emit(ldar(Width::B32, X10, X9));
+        b.emit(cmp_imm(X10, 2));
+        b.b_cond(Cond::Eq, done);
+
+        // Thread-safe ARMv8.0-A LL/SC once-only latch (0 -> 1 -> 2)
+        b.bind(retry);
+        b.emit(ldaxr(Width::B32, X10, X9));
+        b.emit(cmp_imm(X10, 2));
+        b.b_cond(Cond::Eq, done_clrex);
+        b.emit(cmp_imm(X10, 0));
+        b.b_cond(Cond::Ne, spin);
+        b.emit(movz(X11, 1, 0));
+        b.emit(stlxr(Width::B32, X12, X11, X9));
+        b.cbnz(X12, retry);
+
+        // Winner: relocate all static pointers in [PointersStart .. PointersEnd)
+        b.load_item_addr(X10, rt_key(MARKER_POINTERS_START), 0);
+        b.load_item_addr(X11, rt_key(MARKER_POINTERS_END), 0);
+        b.bind(reloc_loop);
+        b.emit(cmp_reg(X10, X11));
+        b.b_cond(Cond::Eq, reloc_done);
+        b.emit(ldr_uoff(Width::B64, X12, X10, 0));
+        b.emit(ldr_uoff(Width::B64, X13, X10, 2));
+        b.emit(add_reg(X12, X12, BASE_REG));
+        b.emit(add_reg(X13, X13, BASE_REG));
+        b.emit(str_uoff(Width::B64, X13, X12, 0));
+        b.emit(add_imm(X10, X10, 24));
+        b.b(reloc_loop);
+        b.bind(reloc_done);
+
+        b.emit(movz(X11, 2, 0));
+        b.emit(stlr(Width::B32, X11, X9));
+        b.b(done);
+
+        b.bind(spin);
+        b.emit(CLREX);
+        b.emit(YIELD);
+        b.b(retry);
+
+        b.bind(done_clrex);
+        b.emit(CLREX);
+
+        b.bind(done);
+    }
+
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+#[derive(Clone, Copy)]
+enum CInLoc {
+    Gpr(u32),
+    Fp(u32),
+    Stack { off: u64, size: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum EntryParamAction {
+    Zero { r_idx: usize },
+    Word { r_idx: usize, src: CInLoc, mask_bool: bool, width: Width },
+    Hfa2F32Word { r_idx: usize, lo: CInLoc, hi: CInLoc },
+    SliceBuf { r_idx: usize, buf_depth: u64, ptr_src: CInLoc, len_src: CInLoc },
+    SmallBuf { r_idx: usize, buf_depth: u64, src: CInLoc, size: u64 },
+    PairGprBuf { r_idx: usize, buf_depth: u64, lo_gpr: u32, hi_gpr: u32, size: u64 },
+    HfaRegBuf { r_idx: usize, buf_depth: u64, first_v: u32, count: usize, is_double: bool },
+    StackAddr { r_idx: usize, c_stack_off: u64 },
+    DirectPtr { r_idx: usize, src: CInLoc },
+}
+
+fn c_in_gpr_fp_off(k: u32) -> i64 {
+    (-96i64).wrapping_sub((k as i64).wrapping_mul(8))
+}
+
+fn c_in_fp_fp_off(k: u32) -> i64 {
+    (-160i64).wrapping_sub((k as i64).wrapping_mul(8))
+}
+
+fn emit_load_c_in(b: &mut CodeBuf, loc: CInLoc, dst: u32) {
+    match loc {
+        CInLoc::Gpr(k) => {
+            b.load_at(Width::B64, dst, FP, c_in_gpr_fp_off(k));
+        }
+        CInLoc::Fp(k) => {
+            b.load_at(Width::B64, dst, FP, c_in_fp_fp_off(k));
+        }
+        CInLoc::Stack { off, size } => {
+            emit_load_nbytes(b, dst, FP, 16u64.wrapping_add(off), size);
+        }
+    }
+}
+
+fn emit_entry_arg_val(b: &mut CodeBuf, act: EntryParamAction, dst: u32) {
+    match act {
+        EntryParamAction::Zero { .. } => {
+            b.emit(movz(dst, 0, 0));
+        }
+        EntryParamAction::Word { src, mask_bool, width, .. } => {
+            emit_load_c_in(b, src, dst);
+            if mask_bool {
+                b.emit(movz(X11, 1, 0));
+                b.emit(and_reg(dst, dst, X11));
+            } else if !matches!(width, Width::B64) {
+                b.emit(uxt(width, dst, dst));
+            }
+        }
+        EntryParamAction::Hfa2F32Word { lo, hi, .. } => {
+            emit_load_c_in(b, lo, dst);
+            b.emit(uxt(Width::B32, dst, dst));
+            emit_load_c_in(b, hi, X12);
+            b.emit(lsl_imm(X12, X12, 32));
+            b.emit(orr_reg(dst, dst, X12));
+        }
+        EntryParamAction::SliceBuf { buf_depth, .. }
+        | EntryParamAction::SmallBuf { buf_depth, .. }
+        | EntryParamAction::PairGprBuf { buf_depth, .. }
+        | EntryParamAction::HfaRegBuf { buf_depth, .. } => {
+            b.sub_const(dst, FP, buf_depth);
+        }
+        EntryParamAction::StackAddr { c_stack_off, .. } => {
+            b.add_const(dst, FP, 16u64.wrapping_add(c_stack_off));
+        }
+        EntryParamAction::DirectPtr { src, .. } => {
+            emit_load_c_in(b, src, dst);
+        }
+    }
+}
+
+fn entry_action_r_idx(act: EntryParamAction) -> usize {
+    match act {
+        EntryParamAction::Zero { r_idx }
+        | EntryParamAction::Word { r_idx, .. }
+        | EntryParamAction::Hfa2F32Word { r_idx, .. }
+        | EntryParamAction::SliceBuf { r_idx, .. }
+        | EntryParamAction::SmallBuf { r_idx, .. }
+        | EntryParamAction::PairGprBuf { r_idx, .. }
+        | EntryParamAction::HfaRegBuf { r_idx, .. }
+        | EntryParamAction::StackAddr { r_idx, .. }
+        | EntryParamAction::DirectPtr { r_idx, .. } => r_idx,
+    }
+}
+
+/// Emit an AAPCS64 C-to-Rattle entry trampoline for an exported `Role::Entry` function.
+///
+/// Preserves all AAPCS64 callee-saved registers (`FP`, `LR`, `X19..X28`), initializes Rattle's
+/// `BASE_REG` (via `RT_LIB_INIT` for `.so`/`.dylib`), `TLS_REG = 0`, and `LIMIT_REG` safely below
+/// `SP`, marshals C arguments (`X0..X7`, `V0..V7`, stack, `X8` indirect return) into Rattle's
+/// calling convention, invokes `target_key`, and marshals the return value back to C.
+#[partial]
+pub fn emit_export_trampoline(
+    crossing: &Crossing,
+    target_key: ItemKey,
+    types: &mut Types<'_>,
+    is_linux: bool,
+    short_branches: bool,
+    relocatable: bool,
+) -> Result<CodeBuf, String> {
+    let header = crossing.header().get();
+    let mut g_args = Vec::new();
+    let mut g: u32 = 0;
+    while g < header.generics.parameter_count {
+        g_args.push(Concrete::scalar(Ty::Unit));
+        g = g.wrapping_add(1);
+    }
+    let env = types
+        .instantiate(&header.generics, &g_args)
+        .map_err(|_| String::from("arm64: export trampoline instantiate failed"))?;
+
+    let mut actions: Vec<EntryParamAction> = Vec::new();
+    let mut ngrn: u32 = 0;
+    let mut nsrn: u32 = 0;
+    let mut nsaa: u64 = 0;
+    // Fixed save area occupies [FP - 224 .. FP]
+    let mut buf_cursor: u64 = 224;
+
+    let mut r_idx: usize = 0;
+    for pty in header.parameters.clone() {
+        let concrete = env
+            .resolve(pty)
+            .map_err(|_| String::from("arm64: export trampoline param resolve failed"))?;
+        let layout = types
+            .layout(concrete)
+            .map_err(|_| String::from("arm64: export trampoline param layout failed"))?;
+        let sz = layout.size();
+        let nat_align = layout.align().max(1);
+        let param_is_word = is_word_type(types, concrete);
+
+        if crossing.is_slice(r_idx) {
+            let ptr_src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            let len_src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+            actions.push(EntryParamAction::SliceBuf {
+                r_idx,
+                buf_depth: buf_cursor,
+                ptr_src,
+                len_src,
+            });
+        } else if sz == 0 {
+            actions.push(EntryParamAction::Zero { r_idx });
+        } else if let Some(is_double) = scalar_float_format(types, concrete) {
+            let w = if is_double { Width::B64 } else { Width::B32 };
+            let src = if nsrn < 8 {
+                let s = CInLoc::Fp(nsrn);
+                nsrn = nsrn.wrapping_add(1);
+                s
+            } else {
+                let align = if is_linux { 8 } else { sz };
+                let slot = if is_linux { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                let s = CInLoc::Stack { off: nsaa, size: sz };
+                nsaa = nsaa.wrapping_add(slot);
+                s
+            };
+            actions.push(EntryParamAction::Word {
+                r_idx,
+                src,
+                mask_bool: false,
+                width: w,
+            });
+        } else if let Some((is_double, count)) = detect_hfa(types, concrete, sz) {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if nsrn.wrapping_add(count as u32) <= 8 {
+                let first_v = nsrn;
+                nsrn = nsrn.wrapping_add(count as u32);
+                if param_is_word {
+                    if count == 1 {
+                        actions.push(EntryParamAction::Word {
+                            r_idx,
+                            src: CInLoc::Fp(first_v),
+                            mask_bool: false,
+                            width: elem_w,
+                        });
+                    } else {
+                        actions.push(EntryParamAction::Hfa2F32Word {
+                            r_idx,
+                            lo: CInLoc::Fp(first_v),
+                            hi: CInLoc::Fp(first_v.wrapping_add(1)),
+                        });
+                    }
+                } else {
+                    buf_cursor = align_up_u64(buf_cursor.wrapping_add(sz), 16);
+                    actions.push(EntryParamAction::HfaRegBuf {
+                        r_idx,
+                        buf_depth: buf_cursor,
+                        first_v,
+                        count,
+                        is_double,
+                    });
+                }
+            } else {
+                nsrn = 8;
+                let align = if is_linux { elem_sz.max(8) } else { elem_sz };
+                let slot = if is_linux { align_up_u64(sz, 8) } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                if param_is_word {
+                    actions.push(EntryParamAction::Word {
+                        r_idx,
+                        src: CInLoc::Stack { off: nsaa, size: sz },
+                        mask_bool: false,
+                        width: Width::from_bytes(sz),
+                    });
+                } else {
+                    actions.push(EntryParamAction::StackAddr {
+                        r_idx,
+                        c_stack_off: nsaa,
+                    });
+                }
+                nsaa = nsaa.wrapping_add(slot);
+            }
+        } else if sz <= 8 {
+            let is_bool = matches!(types.view(concrete), View::Scalar(Ty::Bool));
+            let src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                let is_scalar = matches!(types.view(concrete), View::Scalar(_));
+                let align = if is_linux || !is_scalar { 8 } else { nat_align.min(8) };
+                let slot = if is_linux || !is_scalar { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                let s = CInLoc::Stack { off: nsaa, size: sz };
+                nsaa = nsaa.wrapping_add(slot);
+                s
+            };
+            if param_is_word {
+                actions.push(EntryParamAction::Word {
+                    r_idx,
+                    src,
+                    mask_bool: is_bool,
+                    width: Width::from_bytes(sz),
+                });
+            } else {
+                buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+                actions.push(EntryParamAction::SmallBuf {
+                    r_idx,
+                    buf_depth: buf_cursor,
+                    src,
+                    size: sz,
+                });
+            }
+        } else if sz <= 16 {
+            if is_linux && nat_align == 16 && (ngrn & 1) != 0 {
+                ngrn = ngrn.wrapping_add(1);
+            }
+            if ngrn.wrapping_add(2) <= 8 {
+                buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+                actions.push(EntryParamAction::PairGprBuf {
+                    r_idx,
+                    buf_depth: buf_cursor,
+                    lo_gpr: ngrn,
+                    hi_gpr: ngrn.wrapping_add(1),
+                    size: sz,
+                });
+                ngrn = ngrn.wrapping_add(2);
+            } else {
+                ngrn = 8;
+                let align = nat_align.max(8);
+                nsaa = align_up_u64(nsaa, align);
+                actions.push(EntryParamAction::StackAddr {
+                    r_idx,
+                    c_stack_off: nsaa,
+                });
+                nsaa = nsaa.wrapping_add(align_up_u64(sz, 8));
+            }
+        } else {
+            let src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            actions.push(EntryParamAction::DirectPtr { r_idx, src });
+        }
+        r_idx = r_idx.wrapping_add(1);
+    }
+
+    let param_count = r_idx;
+    let ret_concrete = env
+        .resolve(header.result)
+        .map_err(|_| String::from("arm64: export trampoline result resolve failed"))?;
+    let ret_layout = types
+        .layout(ret_concrete)
+        .map_err(|_| String::from("arm64: export trampoline result layout failed"))?;
+    let ret_sz = ret_layout.size();
+    let ret_is_word = is_word_type(types, ret_concrete);
+    let ret_float = scalar_float_format(types, ret_concrete);
+    let ret_hfa = if ret_float.is_none() {
+        detect_hfa(types, ret_concrete, ret_sz)
+    } else {
+        None
+    };
+    let ret_indirect_x8 = ret_sz > 16 && ret_hfa.is_none();
+
+    let ret_buf_depth = if ret_sz > 0 && !ret_is_word && !ret_indirect_x8 {
+        buf_cursor = align_up_u64(buf_cursor.wrapping_add(ret_sz), 16);
+        buf_cursor
+    } else {
+        0
+    };
+
+    let extra_rattle_args = if param_count > 6 {
+        (param_count.wrapping_sub(6) as u64).wrapping_mul(8)
+    } else {
+        0
+    };
+    let total_frame = align_up_u64(buf_cursor.wrapping_add(extra_rattle_args), 16);
+
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    b.relocatable = relocatable;
+
+    // 1. Prologue: save FP/LR, allocate frame, save X19..X28, X8, X0..X7, D0..D7
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.sub_const(SP, SP, total_frame);
+
+    b.emit(stp_off(X19, X20, FP, -2));
+    b.emit(stp_off(X21, X22, FP, -4));
+    b.emit(stp_off(X23, X24, FP, -6));
+    b.emit(stp_off(X25, TLS_REG, FP, -8));
+    b.emit(stp_off(BASE_REG, LIMIT_REG, FP, -10));
+
+    b.store_at(Width::B64, RES_REG, FP, -88);
+    let mut k: u32 = 0;
+    while k < 8 {
+        b.store_at(Width::B64, arg_reg(k as usize), FP, c_in_gpr_fp_off(k));
+        k = k.wrapping_add(1);
+    }
+    k = 0;
+    while k < 8 {
+        b.emit(fmov_to_gpr(true, X9, k));
+        b.store_at(Width::B64, X9, FP, c_in_fp_fp_off(k));
+        k = k.wrapping_add(1);
+    }
+
+    // 2. Initialize Rattle runtime registers (`BASE_REG`, `TLS_REG`, `LIMIT_REG`)
+    if !relocatable {
+        b.call_item(rt_key(RT_LIB_INIT));
+    }
+    b.emit(movz(TLS_REG, 0, 0));
+    // Set LIMIT_REG = saturating_sub(SP, 384 KiB) so Rattle stack checks succeed safely on
+    // both main threads and 512 KiB pthreads without risking stack overflow.
+    b.emit(mov_sp(X9, SP));
+    b.sub_const(X10, X9, 0x6_0000);
+    b.emit(cmp_reg(X9, X10));
+    b.emit(csel(LIMIT_REG, X10, XZR, Cond::Hi));
+
+    // 3. Materialize local parameter buffers & outgoing Rattle stack args (r_idx >= 6)
+    let mut ai: usize = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            match act {
+                EntryParamAction::SliceBuf { buf_depth, ptr_src, len_src, .. } => {
+                    emit_load_c_in(&mut b, ptr_src, X10);
+                    // C may pass NULL for an empty slice; normalize NULL to non-null aligned 4096.
+                    b.emit(cmp_imm(X10, 0));
+                    b.load_imm(X12, 4096);
+                    b.emit(csel(X10, X12, X10, Cond::Eq));
+                    b.sub_const(X9, FP, buf_depth);
+                    b.store_at(Width::B64, X10, X9, 0);
+                    emit_load_c_in(&mut b, len_src, X10);
+                    b.store_at(Width::B64, X10, X9, 8);
+                }
+                EntryParamAction::SmallBuf { buf_depth, src, size, .. } => {
+                    emit_load_c_in(&mut b, src, X10);
+                    b.sub_const(X9, FP, buf_depth);
+                    emit_store_nbytes(&mut b, X10, X9, 0, size);
+                }
+                EntryParamAction::PairGprBuf { buf_depth, lo_gpr, hi_gpr, size, .. } => {
+                    b.sub_const(X9, FP, buf_depth);
+                    b.load_at(Width::B64, X10, FP, c_in_gpr_fp_off(lo_gpr));
+                    emit_store_nbytes(&mut b, X10, X9, 0, 8);
+                    b.load_at(Width::B64, X10, FP, c_in_gpr_fp_off(hi_gpr));
+                    emit_store_nbytes(&mut b, X10, X9, 8, size.wrapping_sub(8));
+                }
+                EntryParamAction::HfaRegBuf { buf_depth, first_v, count, is_double, .. } => {
+                    let elem_sz: u64 = if is_double { 8 } else { 4 };
+                    let elem_w = if is_double { Width::B64 } else { Width::B32 };
+                    b.sub_const(X9, FP, buf_depth);
+                    let mut j: usize = 0;
+                    while j < count {
+                        b.load_at(
+                            Width::B64,
+                            X10,
+                            FP,
+                            c_in_fp_fp_off(first_v.wrapping_add(j as u32)),
+                        );
+                        b.store_at(elem_w, X10, X9, (j as i64).wrapping_mul(elem_sz as i64));
+                        j = j.wrapping_add(1);
+                    }
+                }
+                EntryParamAction::Zero { .. }
+                | EntryParamAction::Word { .. }
+                | EntryParamAction::Hfa2F32Word { .. }
+                | EntryParamAction::StackAddr { .. }
+                | EntryParamAction::DirectPtr { .. } => {}
+            }
+            let r_i = entry_action_r_idx(act);
+            if r_i >= 6 {
+                emit_entry_arg_val(&mut b, act, X10);
+                let sp_off = (r_i.wrapping_sub(6) as i64).wrapping_mul(8);
+                b.store_at(Width::B64, X10, SP, sp_off);
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+
+    // 4. Populate Rattle register args (X0..X5) and RES_REG (X8)
+    ai = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            let r_i = entry_action_r_idx(act);
+            if r_i < 6 {
+                emit_entry_arg_val(&mut b, act, arg_reg(r_i));
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+    if ret_indirect_x8 {
+        b.load_at(Width::B64, RES_REG, FP, -88);
+    } else if ret_sz > 0 && !ret_is_word {
+        b.sub_const(RES_REG, FP, ret_buf_depth);
+    }
+
+    // 5. Call the compiled Rattle function
+    b.call_item(target_key);
+
+    // 6. Marshal Rattle return value back to AAPCS64 C registers
+    if ret_sz > 0 {
+        if let Some(is_double) = ret_float {
+            b.emit(fmov_from_gpr(is_double, 0, X0));
+        } else if let Some((is_double, count)) = ret_hfa {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if ret_is_word {
+                b.emit(fmov_from_gpr(is_double, 0, X0));
+                if count == 2 && !is_double {
+                    b.emit(lsr_imm(X9, X0, 32));
+                    b.emit(fmov_from_gpr(false, 1, X9));
+                }
+            } else {
+                b.sub_const(X9, FP, ret_buf_depth);
+                let mut j: usize = 0;
+                while j < count {
+                    b.load_at(elem_w, X10, X9, (j as i64).wrapping_mul(elem_sz as i64));
+                    b.emit(fmov_from_gpr(is_double, j as u32, X10));
+                    j = j.wrapping_add(1);
+                }
+            }
+        } else if ret_sz <= 8 {
+            if ret_is_word {
+                match types.view(ret_concrete) {
+                    View::Scalar(Ty::Bool | Ty::Int(IntTy::U8)) => {
+                        b.emit(uxt(Width::B8, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::U16)) => {
+                        b.emit(uxt(Width::B16, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::U32)) => {
+                        b.emit(uxt(Width::B32, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I8)) => {
+                        b.emit(sxt(Width::B8, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I16)) => {
+                        b.emit(sxt(Width::B16, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I32)) => {
+                        b.emit(sxt(Width::B32, X0, X0));
+                    }
+                    _ => {}
+                }
+            } else {
+                b.sub_const(X9, FP, ret_buf_depth);
+                emit_load_nbytes(&mut b, X0, X9, 0, ret_sz);
+            }
+        } else if ret_sz <= 16 {
+            b.sub_const(X9, FP, ret_buf_depth);
+            emit_load_nbytes(&mut b, X0, X9, 0, 8);
+            emit_load_nbytes(&mut b, X1, X9, 8, ret_sz.wrapping_sub(8));
+        }
+        // ret_sz > 16 (non-HFA): Rattle already wrote directly into C's [X8] buffer!
+    }
+
+    // 7. Epilogue: restore callee-saved registers and return to C
+    b.emit(ldp_off(BASE_REG, LIMIT_REG, FP, -10));
+    b.emit(ldp_off(X25, TLS_REG, FP, -8));
+    b.emit(ldp_off(X23, X24, FP, -6));
+    b.emit(ldp_off(X21, X22, FP, -4));
+    b.emit(ldp_off(X19, X20, FP, -2));
     b.emit(mov_sp(SP, FP));
     b.emit(ldp_post(FP, LR, SP, 2));
     b.emit(RET);
