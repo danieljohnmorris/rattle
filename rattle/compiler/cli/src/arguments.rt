@@ -550,6 +550,11 @@ impl<'a> Arguments<'a> {
                     "error: only `build`, `arm64-link` and `verdict` take `--crate-type`",
                 ));
             }
+            if self.is_incremental {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` takes neither `--incremental` nor `--watch`",
+                ));
+            }
             if matches!(self.target, Target::X86_64Linux) {
                 return Err(String::from(
                     "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
