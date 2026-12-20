@@ -28,6 +28,9 @@ mod raw {
 
     #[system_call = "munmap_raw"]
     pub unsafe fn munmap_raw(addr: usize, len: usize) -> isize;
+
+    #[system_call = "fcntl_setfl"]
+    pub unsafe fn fcntl_setfl(fd: u32, cmd: u32, flags: u32) -> isize;
 }
 
 /// Replace the current process image with the executable at `path` (NUL-terminated C string),
@@ -95,4 +98,14 @@ pub unsafe fn mmap_fd(addr: usize, len: usize, prot: u32, flags: u32, fd: u32, o
 #[unconfined]
 pub unsafe fn munmap_raw(addr: usize, len: usize) -> isize {
     raw::munmap_raw(addr, len)
+}
+
+/// Set file status flags (`cmd` must be `F_SETFL` = `4`; e.g. `O_NONBLOCK` = `0x800`, `O_APPEND` = `0x400`).
+#[partial]
+#[unconfined]
+pub fn fcntl_setfl(fd: u32, cmd: u32, flags: u32) -> isize {
+    if cmd != 4 {
+        return -22;
+    }
+    unsafe { raw::fcntl_setfl(fd, cmd, flags) }
 }
