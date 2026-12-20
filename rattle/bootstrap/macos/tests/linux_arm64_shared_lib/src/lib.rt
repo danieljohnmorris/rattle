@@ -1,0 +1,249 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comprehensive AAPCS64 C-ABI library test crate (no `main`) for `.so`, `.a`, and `.dylib`.
+//!
+//! Exercises:
+//! - Scalars (`i8..i64`, `u8..u64`, `bool` masking, `f32`, `f64`, `u128`)
+//! - >8 GPR and >8 FP stack-spilled arguments
+//! - Raw pointers and slices (`&[u32]`, `&mut [u32]`, including empty `(NULL, 0)` slices)
+//! - `#[repr(C)]` structs: 3-byte odd, 8-byte word, 12/16-byte register-pair, >16-byte Rule B.4 / X8
+//! - HFAs: `PairF32`, `Vec2` (2x f64), `Vec4F32` (4x f32)
+//! - `#[unsafe(export_name = "...")]` custom symbol export
+//! - `.rodata` + `.data` static pointer relocations + `.bss` ARMv8.0-A LL/SC `AtomicU64`
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static MAGIC_BYTES: [u8; 8] = *b"RATTLE64";
+static MAGIC_REF: &[u8; 8] = &MAGIC_BYTES;
+static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Small3 {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Small8 {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Pair16 {
+    pub a: u64,
+    pub b: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Wide32 {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PairF32 {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Vec2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Vec4F32 {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_add_i32(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_sub_i8(a: i8, b: i8) -> i8 {
+    a.wrapping_sub(b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_mul_u64(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bool_xor(a: bool, b: bool) -> bool {
+    a ^ b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_f32_fma(a: f32, b: f32, c: f32) -> f32 {
+    a * b + c
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_f64_mix(a: f64, b: f64, c: f64) -> f64 {
+    (a + b) * c
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_sum10_u64(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+) -> u64 {
+    a0.wrapping_add(a1)
+        .wrapping_add(a2)
+        .wrapping_add(a3)
+        .wrapping_add(a4)
+        .wrapping_add(a5)
+        .wrapping_add(a6)
+        .wrapping_add(a7)
+        .wrapping_add(a8)
+        .wrapping_add(a9)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_sum10_f64(
+    f0: f64,
+    f1: f64,
+    f2: f64,
+    f3: f64,
+    f4: f64,
+    f5: f64,
+    f6: f64,
+    f7: f64,
+    f8: f64,
+    f9: f64,
+) -> f64 {
+    f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_u128_step(tag: u32, v: u128) -> u128 {
+    v.wrapping_add(tag as u128)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ptr_add(src: *const i32, dst: *mut i64, delta: i64) -> i64 {
+    unsafe {
+        let base = (*src) as i64;
+        let out = base.wrapping_add(delta);
+        *dst = out;
+        out
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_slice_sum_u32(xs: &[u32]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        acc = acc.wrapping_add(xs[i] as u64);
+        i = i.wrapping_add(1);
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_slice_scale_mut(xs: &mut [u32], factor: u32) -> usize {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        xs[i] = xs[i].wrapping_mul(factor);
+        i = i.wrapping_add(1);
+    }
+    xs.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_small3_rot(s: Small3) -> Small3 {
+    Small3 {
+        a: s.b.wrapping_add(1),
+        b: s.c.wrapping_add(2),
+        c: s.a.wrapping_add(3),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_small8_swap(s: Small8) -> Small8 {
+    Small8 {
+        lo: s.hi.wrapping_add(10),
+        hi: s.lo.wrapping_add(20),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_pair16_mix(p: Pair16, bias: u64) -> Pair16 {
+    Pair16 {
+        a: p.a.wrapping_add(p.b),
+        b: p.b.wrapping_mul(2).wrapping_add(bias),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_wide32_transform(mut w: Wide32, k: u64) -> Wide32 {
+    // Mutate our local copy to verify caller's struct is never clobbered.
+    w.a = w.a.wrapping_add(k);
+    w.b = w.b.wrapping_add(k.wrapping_mul(2));
+    w.c = w.c.wrapping_add(k.wrapping_mul(3));
+    w.d = w.d.wrapping_add(k.wrapping_mul(4));
+    w
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_hfa_pair_f32(p: PairF32, s: f32) -> PairF32 {
+    PairF32 {
+        x: p.x * s + 1.0,
+        y: p.y * s - 1.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_hfa_vec2(v: Vec2, dx: f64, dy: f64) -> Vec2 {
+    Vec2 {
+        x: v.x + dx,
+        y: v.y + dy,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_hfa_vec4_f32(v: Vec4F32) -> Vec4F32 {
+    Vec4F32 {
+        a: v.d,
+        b: v.c,
+        c: v.b,
+        d: v.a,
+    }
+}
+
+#[unsafe(export_name = "rattle_custom_alias")]
+pub extern "C" fn internal_aliased_fn(x: u64) -> u64 {
+    // Exercises .data PtrReloc (MAGIC_REF -> MAGIC_BYTES) and ARMv8.0-A LL/SC AtomicU64!
+    let prev = CALL_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let m0 = MAGIC_REF[0] as u64; // 'R' = 82
+    let m7 = MAGIC_REF[7] as u64; // '4' = 52
+    x.wrapping_add(prev).wrapping_add(m0).wrapping_add(m7)
+}
