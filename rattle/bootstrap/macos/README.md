@@ -7,6 +7,26 @@ Every ARM64 Mach-O binary emitted by `rattle` itself (`rattle build`, `rattle ve
 > [!NOTE]
 > This is an unofficial Apple Silicon macOS port of [`anthropics/rattle`](https://github.com/anthropics/rattle) under the [Apache License 2.0](../../../LICENSE). Upstream `--target x86_64-linux` ELF cross-compilation remains intact, and `--target aarch64-linux` builds static ARM64 Linux executables. Unlike the upstream x86-64 Linux backend, the ARM64 Mach-O backend itself is not formally verified against a formal ARM64/Darwin processor model — AnTT formal proofs verify programs at the MIR/contract level.
 
+## What Is Proved and What Is Tested
+
+| Part | Proved by AnTT | Tested |
+|---|---|---|
+| A program's contracts (`rattle-macos prove`, `rattle verdict`) | Yes, against Rattle's MIR semantics | |
+| Upstream's x86-64 backend (`--target x86_64-linux`) | Yes, down to the bytes, against the x86-64 and Linux models | |
+| Stage 0 backend (`RattleMacOS`, [`src/Proofs.antt`](src/Proofs.antt)) | Its 20 theorems | |
+| ARM64 backend, at `--baseline` and `-O3`: code generation, runtime, Mach-O and ELF writers | No | Yes |
+| macOS system calls, mapped to `libSystem` | No | Yes |
+| Calls in `unproved` modules (for example `io_uring`, `execve`, `fcntl_setfl`) | No | Yes |
+| C libraries (`--crate-type cdylib` or `staticlib`) | The library's own contracts, assuming C callers meet them | Yes |
+
+So a proved program built for ARM64 is only as trustworthy as the ARM64 backend, and that backend is tested, not proved. The tests are:
+
+- The compiler rebuilds itself on macOS, and the last two builds match byte for byte.
+- `self-test` and `check_native.py` run on macOS, at both levels.
+- CI runs the ARM64 Linux programs on every change: static, with glibc, and with musl.
+- Random programs give the same output as `rustc`.
+- The same programs pass on an Android 16 phone, static and with Android's own dynamic linker.
+
 ## Optimized Builds
 
 Pass `-O3 --whole-program --no-fallback` with `--target arm64-macos` or `--target aarch64-linux` for optimized programs. The compiler then runs Rattle's MIR passes before native code generation. At every level, the ARM64 emitter uses direct calls, promotes private stack slots to registers, reuses floating-point results and folds redundant branches. Contributed by [bthnmrgz](https://github.com/bthnmrgz). Like the rest of the ARM64 backend, these passes are not formally verified.
@@ -88,9 +108,9 @@ mkdir -p build/ray_tracer
 | Component | Status | Details |
 |---|---|---|
 | **Self-Hosted Compiler (`build/rattle`)** | Native `arm64` | Full 210-crate Rattle CLI (`build`, `interface`, `codegen-interface`, `mir`, `shims`, `interpret`, `logic`, `contracts`, `theorem`, `typing`, `verdict`, `arm64-link`). Defaults to `--target arm64-macos` while preserving upstream `--target x86_64-linux` ELF cross-compilation. |
-| **ARM64 Linux Target (`--target aarch64-linux`)** | Cross-compiled | Static-PIE ELF with no libc, ARMv8.0-A baseline (Raspberry Pi, AWS Graviton), contributed by [Daniel Morris](https://github.com/danieljohnmorris). Foreign functions are not supported yet, and the compiler itself does not run on Linux. Details: [report](../../../docs/aarch64-linux-report.md). |
+| **ARM64 Linux Target (`--target aarch64-linux`)** | Cross-compiled | Static or dynamic PIE ELF (glibc, musl, Android Bionic), C libraries (`.so`, `.a`, and `.dylib` on macOS), ARMv8.0-A baseline (Raspberry Pi, AWS Graviton) or `--cpu armv8.1-lse`, contributed by [Daniel Morris](https://github.com/danieljohnmorris). Tested on ARM64 Linux in CI and on an Android 16 phone. The compiler itself does not run on Linux. Details: [report](../../../docs/aarch64-linux-report.md). |
 | **Pure-Rattle ARM64 Mach-O Backend ([`compiler/backend/arm64/`](../../compiler/backend/arm64/))** | Native `arm64` | 10 `#![never_panics]` modules (`arm64.rt`, `buf.rt`, `data.rt`, `darwin.rt`, `emit.rt`, `lib.rt`, `macho.rt`, `ops.rt`, `runtime.rt`, `sha256.rt`): direct AArch64 ISA encoding, 8–128-bit & wide/carrying/saturating/atomic/SIMD/float ops, 78 `libSystem.B.dylib` imports, Darwin AAPCS64 FFI adapters, deterministic 16 KiB Mach-O + `LC_DYLD_CHAINED_FIXUPS` + `LC_UUID` + embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC \| CS_LINKER_SIGNED`). |
-| **Embedded AnTT Formal Prover (`build/libantt_facade.dylib`)** | Native `arm64` | Native `aarch64-apple-darwin` dynamic library exporting all 141 `_rattle_shim_*` symbols (`@loader_path/libantt_facade.dylib`). Checks all 42 formal AnTT logic libraries in ~5s, proves contracts/theorems in <1s, rejects false contracts with counterexamples, and emits formally verified signed Mach-O or ELF binaries via `verdict`. |
+| **Embedded AnTT Formal Prover (`build/libantt_facade.dylib`)** | Native `arm64` | Native `aarch64-apple-darwin` dynamic library exporting all 141 `_rattle_shim_*` symbols (`@loader_path/libantt_facade.dylib`). Checks all 42 formal AnTT logic libraries in ~5s, proves contracts/theorems in <1s, rejects false contracts with counterexamples, and emits signed Mach-O or ELF binaries of proved programs via `verdict`. |
 | **Standalone AnTT & Aeneas `proved` Kernel (`antt/`)** | Native `arm64` | Patched [`artifact.rs`](../../../antt/crates/antt-elab/src/artifact.rs) (`LC_UUID` via `current_exe()`), [`raw.rs`](../../../antt/kernels/proved/store/src/raw.rs) (`MAP_PRIVATE \| MAP_ANON`, `MADV_FREE`), and [`lib.rs`](../../../antt/crates/antt-core/src/lib.rs). |
 | **Stage 0 Formal Backend (`RattleMacOS`, [`src/`](src/))** | Verified | 19 pure-AnTT modules + 20 machine-checked formal theorems ([`src/Proofs.antt`](src/Proofs.antt)), independently verified by `antt-core --kernel proved` (`axioms: none`). |
 
@@ -115,11 +135,11 @@ mkdir -p build/ray_tracer
 # Cross-compile from macOS to an ARM64 Linux static-PIE ELF (copy it to the Linux machine and run it there)
 ./rattle/bootstrap/macos/rattle-macos build rattle/tests/programs/hello/src/main.rt -o build/hello-linux --target aarch64-linux
 
-# Formally prove a Rattle program with AnTT (`logic` -> `theorem` -> `verdict`) and emit a verified arm64 Mach-O
+# Formally prove a Rattle program with AnTT (`logic` -> `theorem` -> `verdict`) and emit an arm64 Mach-O (the program is proved; its ARM64 machine code is tested, not proved)
 ./rattle/bootstrap/macos/rattle-macos prove rattle/bootstrap/macos/tests/proved_demo/proved_demo.rt \
   -o build/proved_demo \
   --proof Lib.antt=rattle/bootstrap/macos/tests/proved_demo/proofs.antt
-./build/proved_demo; echo "exit=$?"   # exit=42 (formally proved!)
+./build/proved_demo; echo "exit=$?"   # exit=42 (its contract is proved)
 
 # Run the MIR interpreter natively (takes compiled `.mir` units)
 ./build/rattle interpret --crate-name operations --output build/ops.out \
@@ -152,7 +172,7 @@ python3 rattle/bootstrap/macos/build_rattle.py write-manifest compiler/cli/boots
 python3 rattle/bootstrap/macos/compile.py -j 8 --work build/stage1/bootstrap.work \
   build/stage1/bootstrap.crates build/stage1/bootstrap
 
-# 4. Self-host Stage 2 -> Stage 3 -> Stage 4 and install verified `build/rattle` + `build/libantt_facade.dylib`
+# 4. Self-host Stage 2 -> Stage 3 -> Stage 4 and install `build/rattle` + `build/libantt_facade.dylib`
 python3 rattle/bootstrap/macos/build_rattle.py self-host build/stage1/bootstrap -j 8
 
 # 5. Verify everything end-to-end
