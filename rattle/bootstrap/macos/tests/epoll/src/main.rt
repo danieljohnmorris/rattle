@@ -224,6 +224,10 @@ fn check_epoll_and_fcntl() -> u8 {
 
     // Reject non-F_SETFL commands cleanly.
     if linux::fcntl_setfl(pr, 99, 0) != EINVAL { return 59; }
+    // O_ASYNC would make the kernel send the process signals, so std refuses it and changes nothing.
+    if linux::fcntl_setfl(pr, F_SETFL, O_APPEND | 0x2000) != EINVAL { return 70; }
+    let fl_async = linux::fcntl_getfl(pr, F_GETFL);
+    if fl_async < 0 || ((fl_async as u32) & 0x2000) != 0 { return 71; }
 
     // ioctl_fionbio re-enables O_NONBLOCK cleanly.
     let on = [1u8, 0, 0, 0];

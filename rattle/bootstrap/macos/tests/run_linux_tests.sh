@@ -32,6 +32,7 @@ for level in baseline o3; do
   expect 55 "./remainder-$level"
   expect 42 "./sockets-$level"
   expect 42 "./thread_stack-$level"
+  expect 42 "./epoll-$level"
   expect 0 "./exec_flock-$level"
   expect 0 "./cpu_lse-$level"
 done

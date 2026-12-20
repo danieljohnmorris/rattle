@@ -35,7 +35,7 @@ build() {
 
 # Static programs, at both levels.
 for program in suite:linux_arm64_suite fs_test:fs_test casts:casts remainder:remainder \
-  sockets:sockets thread_stack:thread_stack exec_flock:linux_exec_flock cpu_lse:arm64_cpu_lse; do
+  sockets:sockets thread_stack:thread_stack epoll:epoll exec_flock:linux_exec_flock cpu_lse:arm64_cpu_lse; do
   name=${program%%:*}
   source=$TESTS/${program#*:}/src/main.rt
   build "$name" "$source" "$name-baseline" --baseline

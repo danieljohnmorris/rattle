@@ -510,6 +510,8 @@ fn emit_translate_stat_buf(b: &mut CodeBuf) {
 /// - an unregistered fd returns `-ENOENT` without modifying the kqueue,
 /// - removed filters (e.g. `IN|OUT` -> `IN`) and stale `udata` are completely cleared, and
 /// - level <-> edge (`EV_CLEAR`) and `EPOLLONESHOT` (`EV_DISPATCH`) mode changes take effect.
+/// On `ADD`, an fd that is already registered is updated in place, where Linux returns `-EEXIST`:
+/// kqueue cannot tell whether a filter is registered without changing it.
 fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
     let bad_ev = b.new_label();
     let posix_err = b.new_label();

@@ -101,10 +101,11 @@ pub unsafe fn munmap_raw(addr: usize, len: usize) -> isize {
 }
 
 /// Set file status flags (`cmd` must be `F_SETFL` = `4`; e.g. `O_NONBLOCK` = `0x800`, `O_APPEND` = `0x400`).
+/// Returns `-EINVAL` for `O_ASYNC` (`0x2000`), which would make the kernel send the process signals.
 #[partial]
 #[unconfined]
 pub fn fcntl_setfl(fd: u32, cmd: u32, flags: u32) -> isize {
-    if cmd != 4 {
+    if cmd != 4 || (flags & 0x2000) != 0 {
         return -22;
     }
     unsafe { raw::fcntl_setfl(fd, cmd, flags) }
