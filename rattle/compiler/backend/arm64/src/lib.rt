@@ -32,7 +32,7 @@ pub enum Arm64Os {
     Linux,
 }
 
-use crate::arm64::{movk, movz};
+use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{EncodedData, Interner};
@@ -117,6 +117,18 @@ pub fn compile_program_for(
     main_crate: &str,
     foreign_dylib: Option<&str>,
     limits: CompilationConfig,
+) -> Result<Vec<u8>, String> {
+    emit_program(os, crates, main_crate, foreign_dylib, limits, true)
+}
+
+#[partial]
+fn emit_program(
+    os: Arm64Os,
+    crates: &[Unit],
+    main_crate: &str,
+    foreign_dylib: Option<&str>,
+    limits: CompilationConfig,
+    short_branches: bool,
 ) -> Result<Vec<u8>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
     if is_linux && foreign_dylib.is_some() {
@@ -232,6 +244,7 @@ pub fn compile_program_for(
                 &mut interner,
                 &foreign_adapters,
                 is_linux,
+                short_branches,
             )?;
             code_items.push((key, buf));
         } else if key.kind == KIND_DESCRIPTOR {
@@ -436,6 +449,11 @@ pub fn compile_program_for(
         i = i.wrapping_add(1);
     }
 
+    // B and BL span +/-128 MiB. For larger images select full-width calls instead.
+    if short_branches && text_size > 0x0800_0000 {
+        return emit_program(os, crates, main_crate, foreign_dylib, limits, false);
+    }
+
     let mut data_rel: Vec<u64> = Vec::with_capacity(data_items.len());
     let mut data_size: u64 = 0;
     let mut total_relocs: u64 = 0;
@@ -558,6 +576,17 @@ pub fn compile_program_for(
                         ));
                     };
                     match fix.kind {
+                        FixupKind::Branch { link } => {
+                            let pc = layout.text_start.wrapping_add(text_bytes.len() as u64)
+                                .wrapping_add((fix.word_idx as u64).wrapping_mul(4));
+                            let delta = target_off.wrapping_sub(pc) as i64;
+                            if delta < -0x0800_0000 || delta >= 0x0800_0000 || (delta & 3) != 0 {
+                                return Err(String::from("arm64: text branch out of range"));
+                            }
+                            if let Some(word) = buf.words.get_mut(fix.word_idx) {
+                                *word = if link { bl_rel(delta >> 2) } else { b_rel(delta >> 2) };
+                            }
+                        }
                         FixupKind::U32Offset { rd, addend } => {
                             let val = target_off.wrapping_add(addend);
                             if val > 0xFFFF_FFFF {

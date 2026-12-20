@@ -32,22 +32,6 @@ pub fn write_executable(
     }
     steps::check_ids(&crates, arguments.crate_name)?;
 
-    let arm64_os = match arguments.target {
-        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
-        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
-        Target::X86_64Linux => None,
-    };
-    if let Some(os) = arm64_os {
-        let image = arm64_macos::compile_program_for(
-            os,
-            &crates,
-            arguments.crate_name,
-            arguments.image,
-            arguments.limits,
-        )?;
-        return disk::write_executable_bytes(arguments.output, &image);
-    }
-
     let main = ItemId::root(arguments.crate_name).child("main");
     let program = Program {
         crates: &crates,
@@ -57,6 +41,16 @@ pub fn write_executable(
         limits: arguments.limits,
         runtime: arguments.runtime(),
     };
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        let image = proved::arm64_image(os, arguments, program, arguments.image, pool)?;
+        return disk::write_executable_bytes(arguments.output, &image);
+    }
+
     let message = match proved::build(arguments, program, config::of(arguments), pool) {
         Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
         Err(message) => message,

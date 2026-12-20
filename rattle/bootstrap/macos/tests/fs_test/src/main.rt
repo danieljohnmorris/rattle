@@ -84,7 +84,7 @@ fn main() -> ExitCode {
     loop {
         let n = linux::getdents64(dfd as u32, &mut dbuf, 4096);
         if n < 0 {
-            let _ = linux::close(dfd as u32);
+            let _ = unsafe { linux::close(dfd as u32) };
             return ExitCode::from(16);
         }
         if n == 0 {
@@ -105,7 +105,7 @@ fn main() -> ExitCode {
             let name = &dbuf[off + 19..end];
             if name == b"rattle_macos_fs_beta.txt" {
                 if dtype != 8 {
-                    let _ = linux::close(dfd as u32);
+                    let _ = unsafe { linux::close(dfd as u32) };
                     return ExitCode::from(17);
                 }
                 saw_beta = true;
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
             off += reclen;
         }
     }
-    let _ = linux::close(dfd as u32);
+    let _ = unsafe { linux::close(dfd as u32) };
     if !saw_beta {
         return ExitCode::from(18);
     }

@@ -19,11 +19,16 @@ pub fn rt_key(id: u64) -> ItemKey {
     }
 }
 
-pub fn is_word_type(types: &Types<'_>, c: Concrete) -> bool {
+pub fn is_word_type(types: &mut Types<'_>, c: Concrete) -> bool {
     match types.view(c) {
         View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
         View::Scalar(_) => true,
-        _ => false,
+        // The internal ABI can carry a one-word wrapper in the same register
+        // as its contents. Do not read past a packed or zero-sized object.
+        _ => match types.layout(c) {
+            Ok(layout) => matches!(layout.size(), 1 | 2 | 4 | 8),
+            Err(_) => false,
+        },
     }
 }
 
@@ -1016,9 +1021,6 @@ pub fn emit_foreign_adapter(
                 },
                 sz,
             ));
-        } else if sz == 8 {
-            // Opaque Rust Box<T> struct (passed by address in Rattle, by 8-byte value in C shim!)
-            c_args.push((CArgSrc::RattleDeref64 { r_idx, offset: 0 }, 8));
         } else {
             return Err(String::from("arm64: unsupported foreign parameter size"));
         }
@@ -1090,9 +1092,7 @@ pub fn emit_foreign_adapter(
     // 4. Write C return value into Rattle's return location
     if ret_sz > 0 && !ret_is_word {
         b.load_at(Width::B64, X9, FP, -8);
-        if ret_sz == 8 {
-            b.emit(str_uoff(Width::B64, X0, X9, 0));
-        } else if ret_sz == 16 {
+        if ret_sz == 16 {
             b.emit(str_uoff(Width::B64, X0, X9, 0));
             b.emit(str_uoff(Width::B64, X1, X9, 1));
         }

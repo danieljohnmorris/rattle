@@ -34,13 +34,16 @@ pub fn write_executable(
     };
     if let Some(os) = arm64_os {
         axioms::check(&arguments.axioms, verdict.imports())?;
-        let image = arm64_macos::compile_program_for(
-            os,
-            verdict.crates(),
-            arguments.crate_name,
-            arguments.image,
-            verdict.limits(),
-        )?;
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: arguments.runtime(),
+        };
+        let image = proved::arm64_image(os, arguments, program, arguments.image, pool)?;
         ids.with_own()?;
 
         let list = axioms::list(verdict.imports(), logic_axioms);

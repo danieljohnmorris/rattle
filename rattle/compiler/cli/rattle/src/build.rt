@@ -88,6 +88,10 @@ fn build_listed<'a>(
     steps::check_versions(&build.versions)?;
 
     if is_arm64 {
+        if matches!(arguments.level(), Level::O3) {
+            pool.grow(most_threads, started);
+            pool.set_brief(false);
+        }
         whole::write_executable(arguments, &build.bodies, pool)?;
         return note_unproved();
     }

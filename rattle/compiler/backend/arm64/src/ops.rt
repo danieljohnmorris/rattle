@@ -206,15 +206,11 @@ fn emit_unary_float(b: &mut CodeBuf, op: UnaryOp, fmt: Format) {
             b.emit(cset(X0, Cond::Vs));
         }
         UnaryOp::Canonical => {
-            let ok = b.new_label();
+            // Keep the original bits (including signed zero) unless unordered.
+            // A conditional select avoids a branch at every MaybeNan::to_bits.
             b.emit(fcmp(d, 0, 0));
-            b.b_cond(Cond::Vc, ok);
-            if d {
-                b.load_imm(X0, 0x7FF8_0000_0000_0000);
-            } else {
-                b.load_imm(X0, 0x7FC0_0000);
-            }
-            b.bind(ok);
+            b.emit(if d { movz(X9, 0x7ff8, 3) } else { movz(X9, 0x7fc0, 1) });
+            b.emit(csel(X0, X0, X9, Cond::Vc));
         }
         UnaryOp::ToWhole(_, rounding) => {
             match rounding {

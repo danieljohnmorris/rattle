@@ -346,9 +346,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .size();
                     if elem_sz > 0 {
                         self.load_word(idx_op, X11);
-                        self.b.load_imm(X12, elem_sz);
-                        self.b.emit(mul(X11, X11, X12));
-                        self.b.emit(add_reg(dst_reg, dst_reg, X11));
+                        self.b.add_index(dst_reg, X11, elem_sz);
                     }
                     cur_ty = elem_ty;
                 }
@@ -360,9 +358,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .size();
                     if cur_sz > 0 {
                         self.load_word(idx_op, X11);
-                        self.b.load_imm(X12, cur_sz);
-                        self.b.emit(mul(X11, X11, X12));
-                        self.b.emit(add_reg(dst_reg, dst_reg, X11));
+                        self.b.add_index(dst_reg, X11, cur_sz);
                     }
                 }
                 Projection::Unaligned => {}
@@ -452,7 +448,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
     #[partial]
-    fn resolve_callee_into_x16(&mut self, fref: &FunctionRef<'_>) -> Result<(), String> {
+    fn resolve_callee(&mut self, fref: &FunctionRef<'_>) -> Result<Option<ItemKey>, String> {
         match fref {
             FunctionRef::Function(id, gargs) => {
                 // Check if this is an extern foreign adapter call (`foreign_id(...)`)!
@@ -463,8 +459,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         id: fid,
                         extra: 0,
                     };
-                    self.b.load_item_addr(X16, key, 0);
-                    return Ok(());
+                    return Ok(Some(key));
                 }
                 let mut concrete_args = Vec::new();
                 for ga in gargs.clone() {
@@ -487,8 +482,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     id: cid,
                     extra: 0,
                 };
-                self.b.load_item_addr(X16, key, 0);
-                Ok(())
+                Ok(Some(key))
             }
             FunctionRef::Method(witness_arg, trait_id, method_idx, extra_args) => {
                 match *witness_arg {
@@ -516,8 +510,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             id: cid,
                             extra: 0,
                         };
-                        self.b.load_item_addr(X16, key, 0);
-                        Ok(())
+                        Ok(Some(key))
                     }
                     GenericArg::FromTable(tab_op) => {
                         // Load descriptor ptr from `[table + 16 * method_idx]`, then code ptr from `[desc - 8]`!
@@ -525,7 +518,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let off = (*method_idx as i64).wrapping_mul(16);
                         self.b.load_at(Width::B64, X16, X16, off);
                         self.b.emit(ldur(Width::B64, X16, X16, -8));
-                        Ok(())
+                        Ok(None)
                     }
                     GenericArg::TablePart(tab_op, part_idx) => {
                         self.load_word(tab_op, X16);
@@ -534,7 +527,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let moff = (*method_idx as i64).wrapping_mul(16);
                         self.b.load_at(Width::B64, X16, X16, moff);
                         self.b.emit(ldur(Width::B64, X16, X16, -8));
-                        Ok(())
+                        Ok(None)
                     }
                 }
             }
@@ -542,11 +535,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 // Function pointer points to `descriptor + 8`; code pointer is at `[desc - 8]`!
                 self.load_word(*op, X16);
                 self.b.emit(ldur(Width::B64, X16, X16, -8));
-                Ok(())
+                Ok(None)
             }
             FunctionRef::IndirectC(op) => {
                 self.load_word(*op, X16);
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -958,13 +951,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.store_word(to, X0);
                 }
             }
-            Rvalue::BitCast(_, _, a) => {
+            // ChooseBits permits any NaN encoding. Like Rattle's baseline
+            // generator, preserve the actual bits. Canonical is a distinct op.
+            Rvalue::BitCast(_, _, a) | Rvalue::ChooseBits(_, a) => {
                 self.write_operand_to(*a, FP, neg_off(h.depth))?;
-            }
-            Rvalue::ChooseBits(fmt, a) => {
-                self.load_word(*a, X0);
-                emit_unary_scalar(&mut self.b, UnaryOp::Canonical, Ty::Float(*fmt));
-                self.store_word(to, X0);
             }
             Rvalue::Construct(ty, variant, fields) => {
                 let c = self.resolve_ty(*ty)?;
@@ -1924,12 +1914,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                     matches!(inner, Rvalue::SaturatingCast(..)),
                                 );
                             }
-                            Rvalue::BitCast(_, _, a) => {
+                            Rvalue::BitCast(_, _, a) | Rvalue::ChooseBits(_, a) => {
                                 self.load_lane(*a, i, X0)?;
-                            }
-                            Rvalue::ChooseBits(fmt, a) => {
-                                self.load_lane(*a, i, X0)?;
-                                emit_unary_scalar(&mut self.b, UnaryOp::Canonical, Ty::Float(*fmt));
                             }
                             Rvalue::Intrinsic(name, args) => {
                                 let mut ops = Vec::new();
@@ -2038,6 +2024,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
                         self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
                     }
                     let mut i: u64 = 0;
                     for raw_idx in indices.clone() {
@@ -2058,6 +2045,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     if tmp_bytes > 0 {
                         self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
                     }
                 }
             }
@@ -2077,6 +2065,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
                         self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
                     }
                     let mut i: u64 = 0;
                     while i < count {
@@ -2110,6 +2099,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     if tmp_bytes > 0 {
                         self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
                     }
                 }
             }
@@ -2124,6 +2114,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
                         self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
                     }
                     let mut i: u64 = 0;
                     while i < count {
@@ -2162,6 +2153,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     if tmp_bytes > 0 {
                         self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
                     }
                 }
             }
@@ -2417,8 +2409,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         ai = ai.wrapping_add(1);
                     }
 
-                    // Resolve target code address into X16 FIRST (clobbers X0..X15 only before loading args)
-                    self.resolve_callee_into_x16(&fref)?;
+                    // Dynamic calls need X16 before argument setup. Direct calls need no scratch.
+                    let direct = self.resolve_callee(&fref)?;
 
                     // Load stack args (index >= 6) into [SP + 8*(i - 6)]
                     ai = 6;
@@ -2456,8 +2448,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
                     // Hidden indirect-return pointer in X8 (RES_REG)
                     let rh = self.home(to);
-                    self.b.sub_const(RES_REG, FP, rh.depth);
-                    self.b.emit(blr(X16));
+                    if !rh.is_word && rh.size > 0 {
+                        self.b.sub_const(RES_REG, FP, rh.depth);
+                    }
+                    if let Some(key) = direct {
+                        self.b.call_item(key);
+                    } else {
+                        self.b.emit(blr(X16));
+                    }
                     if rh.is_word && rh.size > 0 {
                         self.store_word(to, X0);
                     }
@@ -2495,15 +2493,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.b.jump_item(rt_key(RT_OVERFLOW));
                 }
                 Statement::Cond(test, t_body, f_body) => {
-                    let l_else = self.b.new_label();
-                    let l_end = self.b.new_label();
+                    let end = self.b.new_label();
                     self.load_word(test, X0);
-                    self.b.cbz(X0, l_else);
-                    self.emit_body(&t_body, cur_depth)?;
-                    self.b.b(l_end);
-                    self.b.bind(l_else);
-                    self.emit_body(&f_body, cur_depth)?;
-                    self.b.bind(l_end);
+                    if f_body.is_empty() {
+                        self.b.test(false, end);
+                        self.emit_body(&t_body, cur_depth)?;
+                    } else if t_body.is_empty() {
+                        self.b.test(true, end);
+                        self.emit_body(&f_body, cur_depth)?;
+                    } else {
+                        let other = self.b.new_label();
+                        self.b.test(false, other);
+                        self.emit_body(&t_body, cur_depth)?;
+                        self.b.b(end);
+                        self.b.bind(other);
+                        self.emit_body(&f_body, cur_depth)?;
+                    }
+                    self.b.bind(end);
                 }
                 Statement::Switch(scrut, arms, otherwise) => {
                     let sty = self.operand_ty(scrut)?;
@@ -2623,6 +2629,7 @@ pub fn compile_function(
     interner: &mut Interner,
     foreign_adapters: &HashMap<u64, Crossing>,
     armv80_atomics: bool,
+    short_branches: bool,
 ) -> Result<CodeBuf, String> {
     let env = types
         .instantiate(&func.generics, generic_args)
@@ -2707,7 +2714,8 @@ pub fn compile_function(
         armv80_atomics,
     };
 
-    // ---- Prologue: stack limit check + frame setup + save RES_REG & X0..X5 + copy params to homes
+    // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
+    ctx.b.short_branches = short_branches;
     let ok_stack = ctx.b.new_label();
     ctx.b.sub_const(X9, SP, frame_total.wrapping_add(16));
     ctx.b.emit(cmp_reg(X9, LIMIT_REG));
@@ -2718,35 +2726,28 @@ pub fn compile_function(
     ctx.b.emit(stp_pre(FP, LR, SP, -2));
     ctx.b.emit(mov_sp(FP, SP));
     ctx.b.sub_const(SP, SP, frame_total);
-    ctx.b.store_at(Width::B64, RES_REG, FP, -8);
-
-    let reg_params = param_count.min(6);
-    let mut pi: usize = 0;
-    while pi < reg_params {
-        ctx.b.store_at(
-            Width::B64,
-            arg_reg(pi),
-            FP,
-            (-16i64).wrapping_sub((pi as i64).wrapping_mul(8)),
-        );
-        pi = pi.wrapping_add(1);
+    ctx.b.frame = frame_total;
+    let entry = ctx.b.words.len();
+    if !result_is_word && result_size > 0 {
+        ctx.b.store_at(Width::B64, RES_REG, FP, -8);
     }
 
-    pi = 0;
+    // copy_fixed uses only scratch registers, leaving later X0..X5 inputs intact.
+    let mut pi: usize = 0;
     while pi < param_count {
         let h = ctx.home(pi as Local);
-        let in_off: i64 = if pi < 6 {
-            (-16i64).wrapping_sub((pi as i64).wrapping_mul(8))
-        } else {
-            16i64.wrapping_add(((pi.wrapping_sub(6)) as i64).wrapping_mul(8))
-        };
         if h.size > 0 {
-            if h.is_word {
-                ctx.b.load_at(Width::B64, X9, FP, in_off);
-                ctx.b.store_at(Width::from_bytes(h.size), X9, FP, neg_off(h.depth));
+            let source = if pi < 6 {
+                arg_reg(pi)
             } else {
-                ctx.b.load_at(Width::B64, X11, FP, in_off);
-                ctx.b.copy_fixed(FP, neg_off(h.depth), X11, 0, h.size);
+                let off = 16i64.wrapping_add(((pi.wrapping_sub(6)) as i64).wrapping_mul(8));
+                ctx.b.load_at(Width::B64, X11, FP, off);
+                X11
+            };
+            if h.is_word {
+                ctx.b.store_at(Width::from_bytes(h.size), source, FP, neg_off(h.depth));
+            } else {
+                ctx.b.copy_fixed(FP, neg_off(h.depth), source, 0, h.size);
             }
         }
         pi = pi.wrapping_add(1);
@@ -2781,6 +2782,9 @@ pub fn compile_function(
     }
 
     ctx.emit_body(&func.body, cursor)?;
+    let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+    ctx.b.promote(entry, &ranges);
+    ctx.b.simplify_copies();
     ctx.b.resolve_labels();
     Ok(ctx.b)
 }

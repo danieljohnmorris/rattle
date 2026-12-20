@@ -42,13 +42,16 @@ pub fn write_executable(
     };
     if let Some(os) = arm64_os {
         ids.with_own()?;
-        let image = arm64_macos::compile_program_for(
-            os,
-            verdict.crates(),
-            arguments.crate_name,
-            None,
-            verdict.limits(),
-        )?;
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: config,
+        };
+        let image = arm64_image(os, arguments, program, None, pool)?;
         return disk::write_executable_bytes(arguments.output, &image);
     }
     let bytes = executable(arguments, verdict, config, pool)?;
@@ -61,6 +64,37 @@ pub fn write_executable(
         &error,
     ));
     disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+/// Both builds and verdicts lower the same MIR for ARM64, on macOS and Linux. The verdict
+/// is about the source MIR. This native code generator is outside that proof.
+#[never_panics]
+#[unconfined]
+pub fn arm64_image(
+    os: arm64_macos::Arm64Os,
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    dylib: Option<&str>,
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
+        let settings = config::of(arguments).keeping_atomics();
+        match worded(arguments, backend::optimized_mir(program, settings, pool)) {
+            Ok(changed) => changed,
+            Err(message) if arguments.refuses_fallback => return Err(message),
+            Err(message) => {
+                disk::note(&format!("note: using original MIR after O3 failed: {message}"))?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let units = match &optimized {
+        Some(changed) => changed.as_slice(),
+        None => program.crates,
+    };
+    arm64_macos::compile_program_for(os, units, arguments.crate_name, dylib, program.limits)
 }
 
 /// The last `requires` is for a verdict with an `asm fn`.
