@@ -31,11 +31,14 @@ use crate::link::routines::Routines;
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::select::find_missing;
 use crate::target::{all_for_the_build, for_the_build};
-use crate::verdict::staged::{Host, define_crates, is_verified, program_path, quote_limits};
+use crate::verdict::staged::{
+    Host, check_library_links, define_crates, is_verified, program_path, quote_limits,
+};
 use crate::{Error, Prover, Theorem};
 use antt::{Interface, Later, Module, Project, StoredInterface, Term};
 use base::{ItemId, ItemPath, Name};
 use codegen::{Named, Unit};
+use foreign::{Crossing, Role};
 use goals::Library;
 pub use layer::Assembled;
 use layer::{Layer, layers_of};
@@ -53,10 +56,28 @@ pub struct Verdict<level l> logic l {
     references: Unit,
     kept: Vec<Name>,
     axioms: Vec<String>,
+    exports: Vec<Crossing>,
     pub ghost was_checked: {
         ∥ (WasChecked {l}) crates main limits uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
+}
+
+#[never_panics]
+fn collect_exports(theorems: &[Theorem]) -> Vec<Crossing> {
+    let mut exports = Vec::new();
+    for theorem in theorems {
+        for it in theorem.foreign.as_slice() {
+            if let (Some((_, bytes)), _) = it.item()
+                && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+                && matches!(crossing.role(), Role::Entry)
+                && crossing.symbol().is_some()
+            {
+                exports.push(crossing);
+            }
+        }
+    }
+    exports
 }
 
 impl Prover {
@@ -113,6 +134,7 @@ impl Prover {
             }
         };
 
+        let exports = collect_exports(&theorems);
         Ok(Verdict {
             crates: mir_of(layers),
             main: main_of(main_crate),
@@ -122,6 +144,77 @@ impl Prover {
             references: routines.references(),
             kept: routines.kept(),
             axioms,
+            exports,
+        })
+    }
+
+    /// Link and check a proved library (no `main` required) exporting `extern "C"` functions.
+    /// Verifies MIR typing, header compatibility, cross-crate contract exports, distinct IDs,
+    /// and zero logic axioms/holes in AnTT.
+    pub fn check_library(
+        &self,
+        mut theorems: Vec<Theorem>,
+        proved: &[StoredInterface],
+        main_crate: &str,
+        limits: CompilationConfig,
+        allows_avx512: bool,
+    ) -> Result<Verdict, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        owners::check_program(&theorems)?;
+        cut_to_slices(&mut theorems);
+        let mut missing = find_missing(&theorems, main_crate);
+        missing.append(&mut find_too_deep(&theorems, limits));
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let stacked = stack(&theorems)?;
+        let added = find_added(&stacked).map_err(|error| vec![error])?;
+        let mut project = self.project();
+        add_interfaces(&mut project, proved);
+        add_slices(&mut project, &theorems, &added, &stacked);
+
+        let routines = Routines::of(&theorems);
+        routines.check_processor(allows_avx512)?;
+        add_typing_with(&mut project, &theorems, &routines, limits);
+
+        let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
+        let (layers, assembled) = (layers_of(&stacked), routines.assembled());
+        let uses_avx512 = assembling::uses_avx512(&assembled, allows_avx512);
+        quoting::add_all(&mut project, &layers);
+
+        let mut program = Module::new();
+        program.take_level();
+        let host = Host {
+            limits,
+            has_routines: !assembled.is_empty(),
+            has_imports: false,
+        };
+        define_crates(&mut program, &theorems, added);
+        check_library_links(&mut program, &stacked, &host);
+        all_for_the_build(&mut program);
+        project.add_module(program_path(), program);
+
+        let axioms = match self.check_generated(project) {
+            Ok(it) => it,
+            Err(errors) => {
+                let crates: Vec<&Theorem> = theorems.iter().collect();
+                return Err(explain_untyped(errors, &crates, limits));
+            }
+        };
+
+        let exports = collect_exports(&theorems);
+        Ok(Verdict {
+            crates: mir_of(layers),
+            main: main_of(main_crate),
+            limits,
+            uses_avx512,
+            assembly: assembling::code_of(assembled),
+            references: routines.references(),
+            kept: routines.kept(),
+            axioms,
+            exports,
         })
     }
 }
@@ -182,6 +275,12 @@ impl Verdict {
         ensures { result ≡ self.now.limits }
     {
         self.limits
+    }
+
+    /// Exported `Role::Entry` C-ABI crossings collected from the verified crates' theorems.
+    #[total]
+    pub fn exports(&self) -> &[Crossing] {
+        self.exports.as_slice()
     }
 
     /// Whether the machine code may use AVX-512.

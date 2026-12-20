@@ -16,7 +16,7 @@ ghost { from std.List use map };
 use crate::ids::Ids;
 use crate::{bodies, config, notes};
 use backend::{Built, Config, Program, Retry};
-use cli::arguments::{Arguments, Arm64Cpu, Target};
+use cli::arguments::{Arguments, Arm64Cpu, CrateType, Target, effective_soname};
 use cli::{disk, messages, mir_file};
 use codegen::BuildError;
 use object::Rope;
@@ -51,7 +51,14 @@ pub fn write_executable(
             limits: verdict.limits(),
             runtime: config,
         };
-        let image = arm64_image(os, arguments, program, None, pool)?;
+        let mut crossings = Vec::new();
+        for export in verdict.exports() {
+            crossings.push(export);
+        }
+        let image = arm64_image_with_crossings(os, arguments, program, &crossings, None, pool)?;
+        if matches!(arguments.crate_type, CrateType::Staticlib) {
+            return disk::write(arguments.output, &image);
+        }
         return disk::write_executable_bytes(arguments.output, &image);
     }
     let bytes = executable(arguments, verdict, config, pool)?;
@@ -90,7 +97,8 @@ pub fn arm64_image_with_crossings(
     dylib: Option<&str>,
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
-    let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
+    let is_bin = matches!(arguments.crate_type, CrateType::Bin);
+    let optimized = if is_bin && matches!(arguments.level(), cli::arguments::Level::O3) {
         let settings = config::of(arguments).keeping_atomics();
         match worded(arguments, backend::optimized_mir(program, settings, pool)) {
             Ok(changed) => changed,
@@ -108,15 +116,22 @@ pub fn arm64_image_with_crossings(
         None => program.crates,
     };
     let cpu = arm64_cpu(arguments, os);
-    arm64_macos::compile_program_with_crossings_and_linker(
+    let output_kind = match arguments.crate_type {
+        CrateType::Bin => arm64_macos::Arm64OutputKind::Executable,
+        CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
+        CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
+    };
+    arm64_macos::compile_with_options(
         os,
         cpu,
+        output_kind,
         units,
         program.crates,
         extra_crossings,
         arguments.crate_name,
         dylib,
         arguments.dynamic_linker,
+        effective_soname(arguments),
         program.limits,
     )
 }

@@ -23,7 +23,7 @@ use crate::{Error, Prover, Theorem};
 use antt::{Fields, Module, Project, StoredInterface, Term};
 use base::{ItemId, Name};
 use codegen::{Named, Unit};
-use foreign::Crossing;
+use foreign::{Crossing, Role};
 use goals::Library;
 use limits::CompilationConfig;
 use mir::{BodyBuf, Function, List, PackedFunction, Statement};
@@ -185,6 +185,7 @@ fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
                 errors.push(Error::NoAxiom(it.name().clone(), reason));
             } else if let Some((function, bytes)) = linkage
                 && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+                && !matches!(crossing.role(), Role::Entry)
                 && let Some(symbol) = crossing.symbol().cloned()
             {
                 imports.push(Import {
