@@ -193,7 +193,9 @@ impl Prover {
         };
         define_crates(&mut program, &theorems, added);
         check_library_links(&mut program, &stacked, &host);
+        quoting::check_same(&mut program, &layers);
         all_for_the_build(&mut program);
+        assembling::define(&mut program, &assembled, uses_avx512);
         project.add_module(program_path(), program);
 
         let axioms = match self.check_generated(project) {
