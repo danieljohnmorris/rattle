@@ -71,7 +71,13 @@ def cmd_build(args: argparse.Namespace) -> None:
     out = Path(args.output).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    wants_library = getattr(args, "crate_type", "bin") != "bin" or bool(getattr(args, "soname", None))
     if args.stage0 or not RATTLE_BIN.exists() or src.suffix != ".rt":
+        if wants_library:
+            sys.exit(
+                "error: --crate-type (cdylib/staticlib) and --soname require the self-hosted "
+                "Stage 1+ compiler (build/rattle) with a .rt input, not Stage 0 compile.py"
+            )
         with tempfile.TemporaryDirectory(prefix="rattle-manifest-") as tmp:
             if src.suffix == ".rt":
                 manifest = Path(tmp) / "crates.manifest"

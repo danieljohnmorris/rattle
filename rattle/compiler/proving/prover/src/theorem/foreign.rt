@@ -108,9 +108,11 @@ fn find_all(
                 linkage_of(plan, item, it.item()),
                 text_of(source, declarations, it.id()),
             ) {
-                // Preserve `Role::Entry` export crossing metadata for library verdicts while
-                // keeping the conditional-verdict refusal reason intact.
-                (Err(reason), _, Some(linkage), _) if signature.is_extern_c() => {
+                // Preserve `Role::Entry` export crossing metadata for local `extern "C" fn`
+                // definitions (library verdicts) without admitting refused foreign imports.
+                (Err(reason), _, Some(linkage), _)
+                    if !signature.is_foreign() && signature.is_extern_c() =>
+                {
                     (Some(linkage), Name::new(reason))
                 }
                 (Err(reason), _, _, _) => (None, Name::new(reason)),
