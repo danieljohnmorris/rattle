@@ -3,7 +3,7 @@
 
 //! What each step reads and writes.
 
-use crate::arguments::{Arguments, Target, has_name};
+use crate::arguments::{Arguments, CrateType, Target, effective_soname, has_name};
 use crate::disk::Summed;
 use crate::header::Kind;
 use crate::stored::{self, Input};
@@ -209,14 +209,27 @@ pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> 
         Target::Arm64Linux => arm64_macos::Arm64Os::Linux,
         _ => arm64_macos::Arm64Os::Macos,
     };
-    let image = arm64_macos::compile_program_for(
+    let output_kind = match arguments.crate_type {
+        CrateType::Bin => arm64_macos::Arm64OutputKind::Executable,
+        CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
+        CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
+    };
+    let image = arm64_macos::compile_with_options(
         os,
+        output_kind,
         &units,
+        &units,
+        &[],
         arguments.crate_name,
         arguments.image,
+        effective_soname(arguments),
         limits,
     )?;
-    let outcome = disk::write_executable_bytes(arguments.output, &image);
+    let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
+        disk::write(arguments.output, &image)
+    } else {
+        disk::write_executable_bytes(arguments.output, &image)
+    };
     std::mem::forget((units, image));
     outcome
 }

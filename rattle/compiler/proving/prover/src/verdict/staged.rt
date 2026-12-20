@@ -132,6 +132,30 @@ pub fn is_verified(
     proof.into_record()
 }
 
+/// Defines header, cross-crate import-satisfaction, and distinct-ID checks in `program` for a
+/// formally proved library crate that exports `extern "C"` functions without a `main`.
+#[never_panics]
+pub fn check_library_links(program: &mut Module, theorems: &[&Theorem], host: &Host) {
+    program.unfold(ItemPath::root("RattleLinux").child("Proofs"), "call_table");
+
+    let (limits, crates) = (host.limits, places_of(theorems));
+    check_headers(program, &crates, limits);
+
+    let mut linked = Vec::new();
+    for &theorem in theorems {
+        let found = on_linux(staged("Staged", "AreExportedBy"), host)
+            .apply(staged_crates(&linked))
+            .apply(Term::project(own(&name_for(theorem, "crate")), "imports"));
+        by_refl(program, &name_for(theorem, "imports"), found);
+        linked.push(theorem);
+    }
+    by_refl(
+        program,
+        "ids_are_apart",
+        staged("Staged", "IdsAreApart").apply(staged_crates(&linked)),
+    );
+}
+
 #[never_panics]
 fn from_headers(lemma: &str, crates: &[Place<'_>], limits: CompilationConfig) -> Term {
     with_loader(lemma, limits)

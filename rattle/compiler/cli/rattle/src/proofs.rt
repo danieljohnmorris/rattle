@@ -12,8 +12,8 @@ use crate::ids::{Ids, StoredIds};
 use crate::inputs::{Inputs, StoredInputs};
 use crate::sources::Sources;
 use antt::{Interface, StoredInterface};
-use base::{IdVec, Name};
-use cli::arguments::{Arguments, name_and_path};
+use base::{IdVec, ItemId, Name};
+use cli::arguments::{Arguments, CrateType, name_and_path};
 use cli::disk::Summed;
 use cli::header::{self, Kind};
 use cli::steps::{open_summed, whole_crate};
@@ -516,15 +516,28 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     let (prover, known) = start(arguments)?;
     let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
 
-    let verdict = prover
-        .check_program(
+    let main_id = ItemId::root(arguments.crate_name).child("main");
+    let has_main = theorems
+        .iter()
+        .any(|it| it.mir().functions().iter().any(|f| f.id() == main_id));
+    let verdict = if !matches!(arguments.crate_type, CrateType::Bin) && !has_main {
+        prover.check_library(
             theorems,
             &proved,
             arguments.crate_name,
             arguments.limits,
             arguments.uses_avx512,
         )
-        .map_err(without_sources)?;
+    } else {
+        prover.check_program(
+            theorems,
+            &proved,
+            arguments.crate_name,
+            arguments.limits,
+            arguments.uses_avx512,
+        )
+    }
+    .map_err(without_sources)?;
 
     crate::assembly::check_references(&verdict)?;
     let described = prover

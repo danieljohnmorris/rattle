@@ -144,6 +144,10 @@ def cmd_build(args: argparse.Namespace) -> None:
         cmd += ["--library-crates", lib_crates]
     if getattr(args, "image", None):
         cmd += ["--image", args.image]
+    if getattr(args, "crate_type", "bin") != "bin":
+        cmd += ["--crate-type", args.crate_type]
+    if getattr(args, "soname", None):
+        cmd += ["--soname", args.soname]
     cmd += specs
     subprocess.run(cmd, cwd=RATTLE_DIR, check=True)
 
@@ -163,6 +167,10 @@ def cmd_prove(args: argparse.Namespace) -> None:
         cmd += ["--crate-name", args.crate_name]
     if getattr(args, "image", None):
         cmd += ["--image", args.image]
+    if getattr(args, "crate_type", "bin") != "bin":
+        cmd += ["--crate-type", args.crate_type]
+    if getattr(args, "soname", None):
+        cmd += ["--soname", args.soname]
     for ax in getattr(args, "axiom", []):
         cmd += ["--axiom", ax]
     for p in args.proof:
@@ -313,6 +321,8 @@ def main() -> None:
     pb.add_argument("-o", "--output", required=True, help="Output executable path")
     pb.add_argument("--profile", choices=["minimal", "core", "bare", "std"], default="std")
     pb.add_argument("--target", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"], default="arm64-macos")
+    pb.add_argument("--crate-type", choices=["bin", "cdylib", "staticlib"], default="bin", help="Output kind: bin (default), cdylib (.so/.dylib), staticlib (.a)")
+    pb.add_argument("--soname", default=None, help="Shared library soname (Linux DT_SONAME) or install name (macOS LC_ID_DYLIB)")
     pb.add_argument("--image", default=None, help="Foreign shared library to dynamically link (dylib on macOS, .so on aarch64-linux)")
     pb.add_argument("--crate-name", default=None)
     pb.add_argument("-j", "--jobs", type=int, default=8)
@@ -327,6 +337,8 @@ def main() -> None:
     pp.add_argument("--image", default=None, help="Foreign shared library for conditional verdicts")
     pp.add_argument("--axiom", action="append", default=[], help="Foreign axiom path (e.g. crate::* or crate::fn_name)")
     pp.add_argument("--target", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"], default="arm64-macos")
+    pp.add_argument("--crate-type", choices=["bin", "cdylib", "staticlib"], default="bin", help="Output kind: bin (default), cdylib (.so/.dylib), staticlib (.a)")
+    pp.add_argument("--soname", default=None, help="Shared library soname (Linux DT_SONAME) or install name (macOS LC_ID_DYLIB)")
     pp.add_argument("--crate-name", default=None)
     pp.add_argument("-j", "--jobs", type=int, default=8)
     pp.set_defaults(func=cmd_prove)
