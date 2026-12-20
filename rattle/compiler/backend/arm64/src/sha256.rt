@@ -202,6 +202,17 @@ pub fn signature_size(code_limit: u64) -> u64 {
 /// `LC_CODE_SIGNATURE` SuperBlob over `binary[0..code_limit]`.
 #[partial]
 pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64) -> Vec<u8> {
+    build_code_signature_with_flags(binary, code_limit, exec_seg_limit, true)
+}
+
+/// Same as [`build_code_signature`], allowing `is_main_binary = false` for `MH_DYLIB`.
+#[partial]
+pub fn build_code_signature_with_flags(
+    binary: &[u8],
+    code_limit: u64,
+    exec_seg_limit: u64,
+    is_main_binary: bool,
+) -> Vec<u8> {
     let n_code = code_limit.wrapping_add(16383) >> 14;
     let cd_ident_off: u32 = 88;
     let cd_hash_off: u32 = cd_ident_off.wrapping_add(IDENT.len() as u32);
@@ -238,7 +249,7 @@ pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64)
     push_be64(&mut out, 0); // codeLimit64
     push_be64(&mut out, 0); // execSegBase (__TEXT fileoff = 0)
     push_be64(&mut out, exec_seg_limit); // execSegLimit (__TEXT filesize)
-    push_be64(&mut out, 1); // execSegFlags = CS_EXECSEG_MAIN_BINARY
+    push_be64(&mut out, if is_main_binary { 1 } else { 0 }); // CS_EXECSEG_MAIN_BINARY for MH_EXECUTE, 0 for MH_DYLIB
 
     out.extend_from_slice(IDENT);
 

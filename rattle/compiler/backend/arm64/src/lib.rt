@@ -16,6 +16,7 @@ mod buf;
 mod darwin;
 mod data;
 mod emit;
+mod linux_ar;
 mod linux_elf;
 mod linux_runtime;
 mod macho;
@@ -26,16 +27,32 @@ mod sha256;
 /// Target operating system & executable format for the ARM64 backend.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Arm64Os {
-    /// Apple Silicon macOS: 16 KiB self-signed Mach-O executable + libSystem + ARMv8.1 LSE atomics.
+    /// Apple Silicon macOS: 16 KiB self-signed Mach-O executable or `.dylib` + libSystem + ARMv8.1 LSE atomics.
     Macos,
-    /// Linux aarch64: 64 KiB-aligned static-PIE or dynamic-PIE ELF64 + `svc #0` + ARMv8.0-A LL/SC atomics.
+    /// Linux aarch64: 64 KiB-aligned static/dynamic-PIE ELF64, `.so` shared lib, or `.a` archive + ARMv8.0-A LL/SC atomics.
     Linux,
+}
+
+/// Output artifact kind for the ARM64 backend.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arm64OutputKind {
+    /// Standalone executable (default; 100% unchanged).
+    Executable,
+    /// C-ABI shared library (`.so` on `aarch64-linux`, `.dylib` on `arm64-macos`).
+    SharedLib,
+    /// C-ABI static archive (`.a` wrapping `ET_REL` `.o` on `aarch64-linux`).
+    StaticLib,
 }
 
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{EncodedData, Interner};
+use crate::linux_ar::{
+    ElfRela, FIRST_GLOBAL_SYM, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC,
+    R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT,
+};
+use crate::linux_elf::ExportedSymbol;
 use crate::linux_runtime::LINUX_BASE_IMPORTS;
 use crate::macho::LayoutOffsets;
 use crate::runtime::rt_key;
@@ -120,7 +137,18 @@ pub fn compile_program_for(
     foreign_dylib: Option<&str>,
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
-    emit_program(os, crates, crates, &[], main_crate, foreign_dylib, limits, true)
+    emit_program(
+        os,
+        Arm64OutputKind::Executable,
+        crates,
+        crates,
+        &[],
+        main_crate,
+        foreign_dylib,
+        None,
+        limits,
+        true,
+    )
 }
 
 /// Compile a program whose MIR may have been transformed by whole-program O3 passes (`crates`),
@@ -138,28 +166,122 @@ pub fn compile_program_with_crossings(
 ) -> Result<Vec<u8>, String> {
     emit_program(
         os,
+        Arm64OutputKind::Executable,
         crates,
         original_crates,
         extra_crossings,
         main_crate,
         foreign_dylib,
+        None,
+        limits,
+        true,
+    )
+}
+
+/// Compile a program or C-ABI library (`.so`, `.a`, or `.dylib`) for the selected ARM64 OS.
+#[partial]
+pub fn compile_with_options(
+    os: Arm64Os,
+    output_kind: Arm64OutputKind,
+    crates: &[Unit],
+    original_crates: &[Unit],
+    extra_crossings: &[&Crossing],
+    main_crate: &str,
+    foreign_dylib: Option<&str>,
+    soname: Option<&str>,
+    limits: CompilationConfig,
+) -> Result<Vec<u8>, String> {
+    emit_program(
+        os,
+        output_kind,
+        crates,
+        original_crates,
+        extra_crossings,
+        main_crate,
+        foreign_dylib,
+        soname,
         limits,
         true,
     )
 }
 
 #[partial]
+fn enqueue_runtime_from_fixups(interner: &mut Interner, buf: &CodeBuf) {
+    let mut i: usize = 0;
+    while i < buf.fixups.len() {
+        if let Some(fix) = buf.fixups.get(i).copied() {
+            if fix.target.kind == KIND_RUNTIME && fix.target.id < 100 {
+                interner.enqueue(fix.target);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+#[partial]
+fn enqueue_runtime_from_relocs(interner: &mut Interner, enc: &EncodedData) {
+    let mut i: usize = 0;
+    while i < enc.relocs.len() {
+        if let Some(r) = enc.relocs.get(i).copied() {
+            if r.target.kind == KIND_RUNTIME && r.target.id < 100 {
+                interner.enqueue(r.target);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+#[partial]
+fn record_export(
+    crossing: Crossing,
+    export_crossings: &mut Vec<Crossing>,
+    seen_export_funcs: &mut HashSet<u64>,
+    seen_export_names: &mut HashMap<String, u64>,
+) -> Result<(), String> {
+    let Some(sym) = crossing.symbol() else {
+        return Ok(());
+    };
+    let fn_bits = crossing.function().to_bits();
+    let sym_str = String::from(sym.as_str());
+    if let Some(&prev_fn) = seen_export_names.get(&sym_str) {
+        if prev_fn != fn_bits {
+            return Err(format!(
+                "error: duplicate exported C symbol `{}`",
+                sym.as_str()
+            ));
+        }
+        return Ok(());
+    }
+    if seen_export_funcs.insert(fn_bits) {
+        seen_export_names.insert(sym_str, fn_bits);
+        export_crossings.push(crossing);
+    }
+    Ok(())
+}
+
+#[partial]
 fn emit_program(
     os: Arm64Os,
+    output_kind: Arm64OutputKind,
     crates: &[Unit],
     original_crates: &[Unit],
     extra_crossings: &[&Crossing],
     main_crate: &str,
     foreign_dylib: Option<&str>,
+    soname: Option<&str>,
     limits: CompilationConfig,
     short_branches: bool,
 ) -> Result<Vec<u8>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
+    let is_library = !matches!(output_kind, Arm64OutputKind::Executable);
+    let relocatable = matches!(output_kind, Arm64OutputKind::StaticLib);
+
+    if !is_linux && relocatable {
+        return Err(String::from(
+            "error: `--crate-type staticlib` is currently supported on `--target aarch64-linux` (use `--crate-type cdylib` for `arm64-macos` `.dylib`)",
+        ));
+    }
+
     // 1. Index all MIR declarations, functions, statics, thread-locals, and foreign crossings
     let mut item_map = ItemMap::new(limits);
     let mut funcs: HashMap<u64, &PackedFunction> = HashMap::new();
@@ -167,6 +289,9 @@ fn emit_program(
     let mut locals: HashMap<u64, &PackedDeclaration> = HashMap::new();
     let mut owned_crossings: Vec<(u64, Crossing)> = Vec::new();
     let mut foreign_adapter_ids: HashSet<u64> = HashSet::new();
+    let mut export_crossings: Vec<Crossing> = Vec::new();
+    let mut seen_export_funcs: HashSet<u64> = HashSet::new();
+    let mut seen_export_names: HashMap<String, u64> = HashMap::new();
 
     // Seed type/item declarations and foreign crossings from `original_crates` first,
     // because whole-program MIR pruning vacates unreferenced `extern-crossing` statics.
@@ -182,6 +307,13 @@ fn emit_program(
                         if foreign_adapter_ids.insert(adapter_bits) {
                             owned_crossings.push((adapter_bits, crossing));
                         }
+                    } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
+                        record_export(
+                            crossing,
+                            &mut export_crossings,
+                            &mut seen_export_funcs,
+                            &mut seen_export_names,
+                        )?;
                     }
                 }
             }
@@ -205,6 +337,13 @@ fn emit_program(
                             if foreign_adapter_ids.insert(adapter_bits) {
                                 owned_crossings.push((adapter_bits, crossing));
                             }
+                        } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
+                            record_export(
+                                crossing,
+                                &mut export_crossings,
+                                &mut seen_export_funcs,
+                                &mut seen_export_names,
+                            )?;
                         }
                     }
                 }
@@ -224,6 +363,8 @@ fn emit_program(
         }
         ci = ci.wrapping_add(1);
     }
+
+    let mut extra_export_indices: Vec<usize> = Vec::new();
     ci = 0;
     while ci < extra_crossings.len() {
         if let Some(&crossing) = extra_crossings.get(ci) {
@@ -232,14 +373,87 @@ fn emit_program(
                 let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
                 foreign_adapter_ids.insert(adapter_bits);
                 foreign_adapters.insert(adapter_bits, crossing);
+            } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
+                if let Some(sym) = crossing.symbol() {
+                    let fn_bits = crossing.function().to_bits();
+                    let sym_str = String::from(sym.as_str());
+                    if let Some(&prev_fn) = seen_export_names.get(&sym_str) {
+                        if prev_fn != fn_bits {
+                            return Err(format!(
+                                "error: duplicate exported C symbol `{}`",
+                                sym.as_str()
+                            ));
+                        }
+                    } else if seen_export_funcs.insert(fn_bits) {
+                        seen_export_names.insert(sym_str, fn_bits);
+                        extra_export_indices.push(ci);
+                    }
+                }
             }
         }
         ci = ci.wrapping_add(1);
     }
 
+    // Unified immutable list of exported `Role::Entry` crossings, sorted deterministically by symbol name
+    let mut all_exports_unsorted: Vec<&Crossing> = Vec::new();
+    ci = 0;
+    while ci < export_crossings.len() {
+        if let Some(c) = export_crossings.get(ci) {
+            all_exports_unsorted.push(c);
+        }
+        ci = ci.wrapping_add(1);
+    }
+    ci = 0;
+    while ci < extra_export_indices.len() {
+        if let Some(&ei) = extra_export_indices.get(ci) {
+            if let Some(&c) = extra_crossings.get(ei) {
+                all_exports_unsorted.push(c);
+            }
+        }
+        ci = ci.wrapping_add(1);
+    }
+
+    let mut sorted_exports: Vec<&Crossing> = Vec::with_capacity(all_exports_unsorted.len());
+    if is_library {
+        // Insertion sort references by export symbol name
+        ci = 0;
+        while ci < all_exports_unsorted.len() {
+            if let Some(&c) = all_exports_unsorted.get(ci) {
+                let cname = c.symbol().map(|n| n.as_str()).unwrap_or("");
+                let mut pos = sorted_exports.len();
+                sorted_exports.push(c);
+                while pos > 0 {
+                    let prev_name = sorted_exports
+                        .get(pos.wrapping_sub(1))
+                        .and_then(|p| p.symbol())
+                        .map(|n| n.as_str())
+                        .unwrap_or("");
+                    if prev_name <= cname {
+                        break;
+                    }
+                    if let Some(&prev_ref) = sorted_exports.get(pos.wrapping_sub(1)) {
+                        if let Some(slot) = sorted_exports.get_mut(pos) {
+                            *slot = prev_ref;
+                        }
+                    }
+                    pos = pos.wrapping_sub(1);
+                }
+                if let Some(slot) = sorted_exports.get_mut(pos) {
+                    *slot = c;
+                }
+            }
+            ci = ci.wrapping_add(1);
+        }
+    }
+
     let main_id = ItemId::root(main_crate).child("main");
-    if !funcs.contains_key(&main_id.to_bits()) {
+    if !is_library && !funcs.contains_key(&main_id.to_bits()) {
         return Err(format!("error: missing `{main_crate}::main`"));
+    }
+    if is_library && sorted_exports.is_empty() {
+        return Err(String::from(
+            "error: library crate has no exported `#[unsafe(no_mangle)] pub extern \"C\" fn` or `#[unsafe(export_name = \"...\")]` functions",
+        ));
     }
 
     // 2. Initialize layout engine, interner, and OS GOT import tables
@@ -250,17 +464,19 @@ fn emit_program(
     let mut linux_imports: Vec<String> = Vec::new();
     let mut foreign_got_by_sym: HashMap<String, u32> = HashMap::new();
     let mut uses_foreign_dylib = false;
-    let mut linux_dynamic = is_linux && foreign_dylib.is_some();
+    let mut linux_dynamic = is_linux && !is_library && foreign_dylib.is_some();
 
     let mut i: usize = 0;
     if is_linux {
-        while i < LINUX_BASE_IMPORTS.len() {
-            if let Some(&sym) = LINUX_BASE_IMPORTS.get(i) {
-                let s = String::from(sym);
-                foreign_got_by_sym.insert(s.clone(), i as u32);
-                linux_imports.push(s);
+        if !is_library {
+            while i < LINUX_BASE_IMPORTS.len() {
+                if let Some(&sym) = LINUX_BASE_IMPORTS.get(i) {
+                    let s = String::from(sym);
+                    foreign_got_by_sym.insert(s.clone(), i as u32);
+                    linux_imports.push(s);
+                }
+                i = i.wrapping_add(1);
             }
-            i = i.wrapping_add(1);
         }
     } else {
         imports.reserve(LIBSYSTEM_IMPORTS.len().wrapping_add(64));
@@ -275,25 +491,62 @@ fn emit_program(
         }
     }
 
-    // 3. Seed worklist: Start first, then core runtime, then `main`
-    let main_cid = interner.intern_callee(main_id, Vec::new());
-    let main_key = ItemKey {
+    // 3. Seed worklist
+    let mut main_key = ItemKey {
         kind: KIND_FUNCTION,
-        id: main_cid,
+        id: 0,
         extra: 0,
     };
-    interner.enqueue(rt_key(RT_START));
-    interner.enqueue(rt_key(RT_PANIC));
-    interner.enqueue(rt_key(RT_OVERFLOW));
-    interner.enqueue(rt_key(RT_MAP_PAGES));
-    interner.enqueue(rt_key(RT_UNMAP_PAGES));
-    interner.enqueue(rt_key(RT_REMAP_PAGES));
-    interner.enqueue(rt_key(RT_WAIT));
-    interner.enqueue(rt_key(RT_WAKE));
-    interner.enqueue(rt_key(RT_SPAWN));
-    interner.enqueue(rt_key(RT_SETTINGS));
-    interner.enqueue(rt_key(RT_IGNORE_ACTION));
-    interner.enqueue(rt_key(RT_BOUNDS));
+    let mut export_trampoline_keys: Vec<ItemKey> = Vec::new();
+    if is_library {
+        if !relocatable {
+            interner.enqueue(rt_key(RT_LIB_INIT));
+            if !is_linux {
+                interner.enqueue(rt_key(RT_LIB_INIT_STATE));
+            }
+        }
+        interner.enqueue(rt_key(RT_PANIC));
+        interner.enqueue(rt_key(RT_OVERFLOW));
+        i = 0;
+        while i < sorted_exports.len() {
+            if let Some(&crossing) = sorted_exports.get(i) {
+                if !funcs.contains_key(&crossing.function().to_bits()) {
+                    return Err(format!(
+                        "error: exported function `{}` has no MIR body",
+                        crossing.name().as_str()
+                    ));
+                }
+                let cid = interner.intern_callee(crossing.function(), Vec::new());
+                let tramp_key = ItemKey {
+                    kind: KIND_EXPORT_TRAMPOLINE,
+                    id: i as u64,
+                    extra: cid,
+                };
+                interner.enqueue(tramp_key);
+                export_trampoline_keys.push(tramp_key);
+            }
+            i = i.wrapping_add(1);
+        }
+    } else {
+        let main_cid = interner.intern_callee(main_id, Vec::new());
+        main_key = ItemKey {
+            kind: KIND_FUNCTION,
+            id: main_cid,
+            extra: 0,
+        };
+        interner.enqueue(rt_key(RT_START));
+        interner.enqueue(rt_key(RT_PANIC));
+        interner.enqueue(rt_key(RT_OVERFLOW));
+        interner.enqueue(rt_key(RT_MAP_PAGES));
+        interner.enqueue(rt_key(RT_UNMAP_PAGES));
+        interner.enqueue(rt_key(RT_REMAP_PAGES));
+        interner.enqueue(rt_key(RT_WAIT));
+        interner.enqueue(rt_key(RT_WAKE));
+        interner.enqueue(rt_key(RT_SPAWN));
+        interner.enqueue(rt_key(RT_SETTINGS));
+        interner.enqueue(rt_key(RT_IGNORE_ACTION));
+        interner.enqueue(rt_key(RT_BOUNDS));
+    }
 
     // 4. BFS monomorphization & emission loop
     let mut code_items: Vec<(ItemKey, CodeBuf)> = Vec::new();
@@ -303,6 +556,7 @@ fn emit_program(
     let mut local_items: Vec<(ItemKey, u64, u64)> = Vec::new();
     let mut linux_start_idx: Option<usize> = None;
     let mut linux_spawn_idx: Option<usize> = None;
+    let mut lib_init_idx: Option<usize> = None;
 
     let mut wi: usize = 0;
     while wi < interner.worklist.len() {
@@ -330,16 +584,45 @@ fn emit_program(
                 &foreign_adapter_ids,
                 is_linux,
                 short_branches,
+                relocatable,
             )?;
+            if is_library {
+                enqueue_runtime_from_fixups(&mut interner, &buf);
+            }
+            code_items.push((key, buf));
+        } else if key.kind == KIND_EXPORT_TRAMPOLINE {
+            let Some(&crossing) = sorted_exports.get(key.id as usize) else {
+                return Err(String::from("arm64: internal missing export crossing"));
+            };
+            let target_key = ItemKey {
+                kind: KIND_FUNCTION,
+                id: key.extra,
+                extra: 0,
+            };
+            let buf = runtime::emit_export_trampoline(
+                crossing,
+                target_key,
+                &mut types,
+                is_linux,
+                short_branches,
+                relocatable,
+            )?;
+            enqueue_runtime_from_fixups(&mut interner, &buf);
             code_items.push((key, buf));
         } else if key.kind == KIND_DESCRIPTOR {
             let enc = data::encode_descriptor(key.id);
+            if is_library {
+                enqueue_runtime_from_relocs(&mut interner, &enc);
+            }
             data_items.push((key, enc));
         } else if key.kind == KIND_TABLE {
             let Some(&target) = interner.tables.get(key.id as usize) else {
                 return Err(String::from("arm64: internal missing table in interner"));
             };
             let enc = data::encode_table(&mut types, target, &mut interner)?;
+            if is_library {
+                enqueue_runtime_from_relocs(&mut interner, &enc);
+            }
             if enc.relocs.is_empty() {
                 rodata_items.push((key, enc));
             } else {
@@ -352,6 +635,9 @@ fn emit_program(
             let decl = pd.get();
             if let Declaration::Static(st) = decl {
                 let enc = data::encode_static(&mut types, &st, &mut interner)?;
+                if is_library {
+                    enqueue_runtime_from_relocs(&mut interner, &enc);
+                }
                 if !enc.relocs.is_empty() {
                     data_items.push((key, enc));
                 } else if enc.writable {
@@ -394,6 +680,11 @@ fn emit_program(
                     runtime::emit_start(main_key)
                 };
                 code_items.push((key, buf));
+            } else if key.id == RT_LIB_INIT {
+                lib_init_idx = Some(code_items.len());
+                code_items.push((key, runtime::emit_lib_init(is_linux, false)));
+            } else if key.id == RT_LIB_INIT_STATE {
+                bss_items.push((key, 8, 8));
             } else if key.id == RT_PANIC {
                 code_items.push((key, runtime::emit_trap(1)));
             } else if key.id == RT_OVERFLOW {
@@ -436,7 +727,7 @@ fn emit_program(
             } else if key.id == RT_SPAWN {
                 let buf = if is_linux {
                     linux_spawn_idx = Some(code_items.len());
-                    linux_runtime::emit_spawn()
+                    linux_runtime::emit_spawn_with_reloc(relocatable)
                 } else {
                     runtime::emit_spawn()
                 };
@@ -472,7 +763,9 @@ fn emit_program(
                 ));
             };
             let got_slot = if is_linux {
-                linux_dynamic = true;
+                if !is_library {
+                    linux_dynamic = true;
+                }
                 if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
                     return Err(format!(
                         "error: foreign function `{}` requires `--image <shared-library>`",
@@ -519,14 +812,20 @@ fn emit_program(
                     slot
                 }
             };
-            let buf = runtime::emit_foreign_adapter(crossing, &mut types, got_slot, is_linux)?;
+            let buf = runtime::emit_foreign_adapter_with_reloc(
+                crossing,
+                &mut types,
+                got_slot,
+                is_linux,
+                relocatable,
+            )?;
             code_items.push((key, buf));
         }
     }
 
     // Upgrade Linux `_start` and `spawn` to hosted glibc (`__libc_start_main` + `pthread_create`)
-    // when emitting a dynamic-PIE ELF64 binary; static-PIE keeps raw `_start` + `clone(220)`.
-    if is_linux && linux_dynamic {
+    // when emitting a dynamic-PIE ELF64 executable; static-PIE and libraries keep raw `clone(220)`.
+    if is_linux && !is_library && linux_dynamic {
         if let Some(idx) = linux_start_idx {
             if let Some(slot) = code_items.get_mut(idx) {
                 slot.1 = linux_runtime::emit_start_dynamic(main_key);
@@ -544,6 +843,30 @@ fn emit_program(
     }
 
     // 5. Compute section-relative offsets
+    let mut data_rel: Vec<u64> = Vec::with_capacity(data_items.len());
+    let mut data_size: u64 = 0;
+    let mut total_relocs: u64 = 0;
+    i = 0;
+    while i < data_items.len() {
+        if let Some((_, enc)) = data_items.get(i) {
+            data_size = align_up(data_size, enc.align);
+            data_rel.push(data_size);
+            data_size = data_size.wrapping_add(enc.bytes.len() as u64);
+            total_relocs = total_relocs.wrapping_add(enc.relocs.len() as u64);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // On macOS `.dylib`, upgrade `RT_LIB_INIT` to include thread-safe once-only static pointer
+    // relocation whenever `total_relocs > 0` (must run BEFORE computing `text_rel`!).
+    if !is_linux && is_library && total_relocs > 0 {
+        if let Some(idx) = lib_init_idx {
+            if let Some(slot) = code_items.get_mut(idx) {
+                slot.1 = runtime::emit_lib_init(false, true);
+            }
+        }
+    }
+
     let mut rodata_rel: Vec<u64> = Vec::with_capacity(rodata_items.len());
     let mut rodata_size: u64 = 0;
     i = 0;
@@ -571,28 +894,16 @@ fn emit_program(
     if short_branches && text_size > 0x0800_0000 {
         return emit_program(
             os,
+            output_kind,
             crates,
             original_crates,
             extra_crossings,
             main_crate,
             foreign_dylib,
+            soname,
             limits,
             false,
         );
-    }
-
-    let mut data_rel: Vec<u64> = Vec::with_capacity(data_items.len());
-    let mut data_size: u64 = 0;
-    let mut total_relocs: u64 = 0;
-    i = 0;
-    while i < data_items.len() {
-        if let Some((_, enc)) = data_items.get(i) {
-            data_size = align_up(data_size, enc.align);
-            data_rel.push(data_size);
-            data_size = data_size.wrapping_add(enc.bytes.len() as u64);
-            total_relocs = total_relocs.wrapping_add(enc.relocs.len() as u64);
-        }
-        i = i.wrapping_add(1);
     }
 
     let mut bss_rel: Vec<u64> = Vec::with_capacity(bss_items.len());
@@ -619,10 +930,264 @@ fn emit_program(
         i = i.wrapping_add(1);
     }
 
+    // ---- Path A: Linux `ET_REL` Static Archive (`.a`)
+    if relocatable {
+        let locals_in_bss_start = align_up(bss_size, 16);
+        let total_bss_size = locals_in_bss_start.wrapping_add(locals_size);
+
+        let mut sec_map: HashMap<ItemKey, (u32, u64)> = HashMap::new();
+        i = 0;
+        while i < rodata_items.len() {
+            if let (Some((k, _)), Some(&rel)) = (rodata_items.get(i), rodata_rel.get(i)) {
+                sec_map.insert(*k, (SEC_RODATA, rel));
+            }
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < code_items.len() {
+            if let (Some((k, _)), Some(&rel)) = (code_items.get(i), text_rel.get(i)) {
+                sec_map.insert(*k, (SEC_TEXT, rel));
+            }
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < data_items.len() {
+            if let (Some((k, _)), Some(&rel)) = (data_items.get(i), data_rel.get(i)) {
+                sec_map.insert(*k, (SEC_DATA, rel));
+            }
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < bss_items.len() {
+            if let (Some(&(k, _, _)), Some(&rel)) = (bss_items.get(i), bss_rel.get(i)) {
+                sec_map.insert(k, (SEC_BSS, rel));
+            }
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < local_items.len() {
+            if let (Some(&(k, _, _)), Some(&rel)) = (local_items.get(i), locals_rel.get(i)) {
+                sec_map.insert(k, (SEC_BSS, locals_in_bss_start.wrapping_add(rel)));
+            }
+            i = i.wrapping_add(1);
+        }
+        sec_map.insert(rt_key(MARKER_LOCALS_START), (SEC_BSS, locals_in_bss_start));
+
+        // Collect exported trampoline offsets & sizes within `.text`
+        let mut exports: Vec<ExportedSymbol> = Vec::with_capacity(export_trampoline_keys.len());
+        i = 0;
+        while i < export_trampoline_keys.len() {
+            if let (Some(&tkey), Some(&crossing)) =
+                (export_trampoline_keys.get(i), sorted_exports.get(i))
+            {
+                let off = sec_map.get(&tkey).map(|p| p.1).unwrap_or(0);
+                let mut sz: u64 = 0;
+                let mut ci2: usize = 0;
+                while ci2 < code_items.len() {
+                    if let Some((ck, cbuf)) = code_items.get(ci2) {
+                        if *ck == tkey {
+                            sz = cbuf.byte_len();
+                            break;
+                        }
+                    }
+                    ci2 = ci2.wrapping_add(1);
+                }
+                if let Some(sym) = crossing.symbol() {
+                    exports.push(ExportedSymbol {
+                        name: String::from(sym.as_str()),
+                        offset: off,
+                        size: sz,
+                    });
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+
+        // Patch `.text` internal branches & emit `.rela.text` for `AdrpAdd` and `CallExt`
+        let mut text_bytes: Vec<u8> = Vec::with_capacity(text_size as usize);
+        let mut text_relas: Vec<ElfRela> = Vec::new();
+        i = 0;
+        while i < code_items.len() {
+            if let Some((_, buf)) = code_items.get_mut(i) {
+                let item_base = text_bytes.len() as u64;
+                let mut fi: usize = 0;
+                while fi < buf.fixups.len() {
+                    if let Some(fix) = buf.fixups.get(fi).copied() {
+                        let fix_off = item_base.wrapping_add((fix.word_idx as u64).wrapping_mul(4));
+                        match fix.kind {
+                            FixupKind::Branch { link } => {
+                                let Some(&(sec, target_off)) = sec_map.get(&fix.target) else {
+                                    return Err(format!(
+                                        "arm64(ET_REL): unresolved branch kind={} id={}",
+                                        fix.target.kind, fix.target.id
+                                    ));
+                                };
+                                if sec != SEC_TEXT {
+                                    return Err(String::from("arm64(ET_REL): branch target outside .text"));
+                                }
+                                let delta = target_off.wrapping_sub(fix_off) as i64;
+                                if delta < -0x0800_0000 || delta >= 0x0800_0000 || (delta & 3) != 0 {
+                                    return Err(String::from("arm64(ET_REL): text branch out of range"));
+                                }
+                                if let Some(word) = buf.words.get_mut(fix.word_idx) {
+                                    *word = if link { bl_rel(delta >> 2) } else { b_rel(delta >> 2) };
+                                }
+                            }
+                            FixupKind::U32Offset { rd, addend } => {
+                                let val = if fix.target == rt_key(MARKER_LOCALS_SIZE) {
+                                    locals_size.wrapping_add(addend)
+                                } else {
+                                    return Err(format!(
+                                        "arm64(ET_REL): unexpected U32Offset fixup kind={} id={}",
+                                        fix.target.kind, fix.target.id
+                                    ));
+                                };
+                                if let Some(w0) = buf.words.get_mut(fix.word_idx) {
+                                    *w0 = movz(rd, (val & 0xFFFF) as u32, 0);
+                                }
+                                if let Some(w1) = buf.words.get_mut(fix.word_idx.wrapping_add(1)) {
+                                    *w1 = movk(rd, ((val >> 16) & 0xFFFF) as u32, 1);
+                                }
+                            }
+                            FixupKind::AdrpAdd { addend, .. } => {
+                                let Some(&(sym_idx, sec_off)) = sec_map.get(&fix.target) else {
+                                    return Err(format!(
+                                        "arm64(ET_REL): unresolved AdrpAdd kind={} id={}",
+                                        fix.target.kind, fix.target.id
+                                    ));
+                                };
+                                let final_addend = sec_off.wrapping_add(addend) as i64;
+                                text_relas.push(ElfRela {
+                                    offset: fix_off,
+                                    sym_idx,
+                                    reloc_type: R_AARCH64_ADR_PREL_PG_HI21,
+                                    addend: final_addend,
+                                });
+                                text_relas.push(ElfRela {
+                                    offset: fix_off.wrapping_add(4),
+                                    sym_idx,
+                                    reloc_type: R_AARCH64_ADD_ABS_LO12_NC,
+                                    addend: final_addend,
+                                });
+                            }
+                            FixupKind::CallExt => {
+                                let sym_idx = FIRST_GLOBAL_SYM
+                                    .wrapping_add(exports.len() as u32)
+                                    .wrapping_add(fix.target.id as u32);
+                                text_relas.push(ElfRela {
+                                    offset: fix_off,
+                                    sym_idx,
+                                    reloc_type: R_AARCH64_CALL26,
+                                    addend: 0,
+                                });
+                            }
+                        }
+                    }
+                    fi = fi.wrapping_add(1);
+                }
+                let mut wi2: usize = 0;
+                while wi2 < buf.words.len() {
+                    if let Some(&w) = buf.words.get(wi2) {
+                        push_u32_le(&mut text_bytes, w);
+                    }
+                    wi2 = wi2.wrapping_add(1);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+
+        let mut rodata_bytes: Vec<u8> = Vec::with_capacity(rodata_size as usize);
+        i = 0;
+        while i < rodata_items.len() {
+            if let (Some((_, enc)), Some(&rel)) = (rodata_items.get(i), rodata_rel.get(i)) {
+                pad_to(&mut rodata_bytes, rel as usize);
+                rodata_bytes.extend_from_slice(&enc.bytes);
+            }
+            i = i.wrapping_add(1);
+        }
+
+        let mut data_bytes: Vec<u8> = Vec::with_capacity(data_size as usize);
+        let mut data_relas: Vec<ElfRela> = Vec::new();
+        i = 0;
+        while i < data_items.len() {
+            if let (Some((_, enc)), Some(&rel)) = (data_items.get(i), data_rel.get(i)) {
+                pad_to(&mut data_bytes, rel as usize);
+                data_bytes.extend_from_slice(&enc.bytes);
+                let mut ri: usize = 0;
+                while ri < enc.relocs.len() {
+                    if let Some(r) = enc.relocs.get(ri).copied() {
+                        let Some(&(sym_idx, sec_off)) = sec_map.get(&r.target) else {
+                            return Err(format!(
+                                "arm64(ET_REL): unresolved data reloc kind={} id={}",
+                                r.target.kind, r.target.id
+                            ));
+                        };
+                        data_relas.push(ElfRela {
+                            offset: rel.wrapping_add(r.offset),
+                            sym_idx,
+                            reloc_type: R_AARCH64_ABS64,
+                            addend: sec_off.wrapping_add(r.addend) as i64,
+                        });
+                    }
+                    ri = ri.wrapping_add(1);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+
+        let obj_bytes = linux_ar::emit_relocatable_object(
+            &text_bytes,
+            &rodata_bytes,
+            &data_bytes,
+            total_bss_size,
+            &exports,
+            &linux_imports,
+            &text_relas,
+            &data_relas,
+        );
+        return Ok(linux_ar::wrap_ar_archive(main_crate, &obj_bytes, &exports));
+    }
+
+    // ---- Path B: Executable or Shared Library (`.so` / `.dylib`)
     let pointers_len = total_relocs.wrapping_mul(24);
     let mut linux_dyn_plan: Option<linux_elf::DynamicPlan> = None;
+    let mut linux_shared_plan: Option<linux_elf::SharedPlan> = None;
+
+    let mut export_names_vec: Vec<String> = Vec::with_capacity(sorted_exports.len());
+    if is_library {
+        i = 0;
+        while i < sorted_exports.len() {
+            if let Some(&c) = sorted_exports.get(i) {
+                if let Some(sym) = c.symbol() {
+                    export_names_vec.push(String::from(sym.as_str()));
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
     let layout = if is_linux {
-        if linux_dynamic {
+        if is_library {
+            let active_linux_lib = if uses_foreign_dylib || foreign_dylib.is_some() {
+                foreign_dylib
+            } else {
+                None
+            };
+            let (l, plan) = linux_elf::compute_shared_layout(
+                pointers_len,
+                rodata_size,
+                text_size,
+                data_size,
+                bss_size,
+                locals_size,
+                &linux_imports,
+                &export_names_vec,
+                active_linux_lib,
+                soname,
+            );
+            linux_shared_plan = Some(plan);
+            l
+        } else if linux_dynamic {
             let active_linux_lib = if uses_foreign_dylib || foreign_dylib.is_some() {
                 foreign_dylib
             } else {
@@ -702,12 +1267,48 @@ fn emit_program(
     let entry_offset = *offsets
         .get(&rt_key(RT_START))
         .unwrap_or(&layout.text_start);
+    let lib_init_offset = *offsets
+        .get(&rt_key(RT_LIB_INIT))
+        .unwrap_or(&layout.text_start);
     offsets.insert(rt_key(MARKER_POINTERS_START), layout.pointers_start);
     offsets.insert(rt_key(MARKER_POINTERS_END), layout.pointers_end);
     offsets.insert(rt_key(MARKER_IMPORTS_START), layout.imports_start);
     offsets.insert(rt_key(MARKER_LOCALS_START), layout.locals_start);
     offsets.insert(rt_key(MARKER_LOCALS_SIZE), locals_size);
     offsets.insert(rt_key(MARKER_START_OFF), entry_offset);
+    offsets.insert(rt_key(MARKER_LIB_INIT_OFF), lib_init_offset);
+
+    // Collect exported symbols with final image offsets and byte sizes (for `.so` / `.dylib`)
+    let mut exports: Vec<ExportedSymbol> = Vec::new();
+    if is_library {
+        i = 0;
+        while i < export_trampoline_keys.len() {
+            if let (Some(&tkey), Some(&crossing)) =
+                (export_trampoline_keys.get(i), sorted_exports.get(i))
+            {
+                let off = *offsets.get(&tkey).unwrap_or(&layout.text_start);
+                let mut sz: u64 = 0;
+                let mut ci2: usize = 0;
+                while ci2 < code_items.len() {
+                    if let Some((ck, cbuf)) = code_items.get(ci2) {
+                        if *ck == tkey {
+                            sz = cbuf.byte_len();
+                            break;
+                        }
+                    }
+                    ci2 = ci2.wrapping_add(1);
+                }
+                if let Some(sym) = crossing.symbol() {
+                    exports.push(ExportedSymbol {
+                        name: String::from(sym.as_str()),
+                        offset: off,
+                        size: sz,
+                    });
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+    }
 
     // 7. Patch code fixups and emit `__text` bytes
     let mut text_bytes: Vec<u8> = Vec::with_capacity(text_size as usize);
@@ -746,6 +1347,11 @@ fn emit_program(
                             if let Some(w1) = buf.words.get_mut(fix.word_idx.wrapping_add(1)) {
                                 *w1 = movk(rd, ((val >> 16) & 0xFFFF) as u32, 1);
                             }
+                        }
+                        FixupKind::AdrpAdd { .. } | FixupKind::CallExt => {
+                            return Err(String::from(
+                                "arm64: internal relocatable fixup in non-relocatable image",
+                            ));
                         }
                     }
                 }
@@ -807,9 +1413,19 @@ fn emit_program(
         i = i.wrapping_add(1);
     }
 
-    // 9. Emit complete native ARM64 executable (Linux static/dynamic-PIE ELF64 or macOS Mach-O)
+    // 9. Emit complete native ARM64 image (Linux ELF64 executable/`.so` or macOS Mach-O executable/`.dylib`)
     if is_linux {
-        let image = if let Some(ref plan) = linux_dyn_plan {
+        let image = if let Some(ref plan) = linux_shared_plan {
+            linux_elf::emit_shared_library(
+                layout,
+                plan,
+                &exports,
+                &pointers_bytes,
+                &rodata_bytes,
+                &text_bytes,
+                &data_bytes,
+            )
+        } else if let Some(ref plan) = linux_dyn_plan {
             linux_elf::emit_dynamic_executable(
                 layout,
                 plan,
@@ -837,6 +1453,22 @@ fn emit_program(
     } else {
         None
     };
+    if is_library {
+        let default_install = format!("lib{main_crate}.dylib");
+        let install_name = soname.unwrap_or(default_install.as_str());
+        let image = macho::emit_dylib(
+            layout,
+            &exports,
+            &pointers_bytes,
+            &rodata_bytes,
+            &text_bytes,
+            &data_bytes,
+            &imports,
+            active_dylib,
+            install_name,
+        );
+        return Ok(image);
+    }
     let image = macho::emit_executable(
         layout,
         entry_offset,
