@@ -1,0 +1,4 @@
+-- Default integer tactic for AnTT-proved auth-policy C-ABI library (0 axioms, 0 holes)
+from RattleIntegers.Proofs.Integer use integers
+
+pub ruleset default_tactic = (integers)

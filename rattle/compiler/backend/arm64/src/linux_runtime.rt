@@ -331,8 +331,13 @@ pub fn emit_wake() -> CodeBuf {
 // ---- Thread spawning (raw Linux `clone` + guard page + per-thread TLS + register-only exit)
 
 pub fn emit_spawn() -> CodeBuf {
+    emit_spawn_with_reloc(false)
+}
+
+pub fn emit_spawn_with_reloc(relocatable: bool) -> CodeBuf {
     // ABI: X0=entry_desc, X1=arg, X2=stack_size -> X0=1 (ok) or 0 (fail)
     let mut b = CodeBuf::new();
+    b.relocatable = relocatable;
     let have_stack = b.new_label();
     let min_stack_ok = b.new_label();
     let skip_tls = b.new_label();
@@ -409,9 +414,8 @@ pub fn emit_spawn() -> CodeBuf {
     emit_svc(&mut b, SYS_MMAP);
     branch_if_linux_err(&mut b, fail_unmap_stack);
     b.emit(mov_reg(X24, X0)); // tls_base
-    b.load_item_offset(X9, rt_key(MARKER_LOCALS_START), 0);
-    b.emit(add_reg(X9, BASE_REG, X9));
-    b.emit(sub_reg(X25, X24, X9)); // tls_delta = tls_base - (BASE_REG + locals_start)
+    b.load_item_addr(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(sub_reg(X25, X24, X9)); // tls_delta = tls_base - locals_addr
 
     b.bind(skip_tls);
     // Write 8-word launch frame at top of child stack (64 bytes, 16-byte aligned)

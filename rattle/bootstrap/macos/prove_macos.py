@@ -127,6 +127,8 @@ def prove_standalone(
     image: str | None = None,
     axioms: list[str] | None = None,
     dynamic_linker: str | None = None,
+    crate_type: str = "bin",
+    soname: str | None = None,
 ) -> None:
     hashes_file, checked_dir, libs = ensure_checked_logic(rattle, logic_cache, threads)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -190,10 +192,14 @@ def prove_standalone(
         cmd_verdict += ["--image", image]
     if dynamic_linker:
         cmd_verdict += ["--dynamic-linker", dynamic_linker]
+    if crate_type != "bin":
+        cmd_verdict += ["--crate-type", crate_type]
+    if soname:
+        cmd_verdict += ["--soname", soname]
     for ax in axioms or []:
         cmd_verdict += ["--axiom", ax]
     cmd_verdict.append(str(theorem_file))
-    print(f"[prove] running verdict -> {out_bin} (target={target}) ...", flush=True)
+    print(f"[prove] running verdict -> {out_bin} (target={target}, crate_type={crate_type}) ...", flush=True)
     res = subprocess.run(cmd_verdict, cwd=RATTLE_DIR)
     if res.returncode != 0:
         raise RuntimeError(f"rattle verdict failed with exit code {res.returncode}")
@@ -212,6 +218,8 @@ def main() -> None:
     ap.add_argument("--crate-name", default=None)
     ap.add_argument("--target", default="arm64-macos", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"])
     ap.add_argument("--cpu", default=None, choices=["armv8.0-a", "armv8.1-lse"])
+    ap.add_argument("--crate-type", default="bin", choices=["bin", "cdylib", "staticlib"])
+    ap.add_argument("--soname", default=None)
     ap.add_argument("-j", "--threads", type=int, default=8)
     ap.add_argument("--proof", action="append", default=[], help="AnTT proof file (path or relname=path)")
     ap.add_argument("--image", default=None, help="Foreign shared library for conditional verdicts")
@@ -236,6 +244,8 @@ def main() -> None:
         image=args.image,
         axioms=args.axiom,
         dynamic_linker=args.dynamic_linker,
+        crate_type=args.crate_type,
+        soname=args.soname,
     )
 
 

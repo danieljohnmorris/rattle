@@ -15,7 +15,7 @@ use antt::{Module, Project};
 use base::{IdVec, ItemId, ItemPath, Name, Span};
 use codegen::{Named, Unit};
 use descriptions::{Written, terms_around, texts_of};
-use foreign::Crossing;
+use foreign::{Crossing, Role};
 use goals::{Offer, Plan};
 use mir::PackedFunction;
 use statements::{Scope, Sort};
@@ -108,6 +108,13 @@ fn find_all(
                 linkage_of(plan, item, it.item()),
                 text_of(source, declarations, it.id()),
             ) {
+                // Preserve `Role::Entry` export crossing metadata for local `extern "C" fn`
+                // definitions (library verdicts) without admitting refused foreign imports.
+                (Err(reason), _, Some(linkage), _)
+                    if !signature.is_foreign() && signature.is_extern_c() =>
+                {
+                    (Some(linkage), Name::new(reason))
+                }
                 (Err(reason), _, _, _) => (None, Name::new(reason)),
                 (_, Some(reason), _, _) => (None, Name::from_string(reason)),
                 (Ok(heading), None, Some(linkage), Some(text)) => (
@@ -399,7 +406,9 @@ fn text_of(source: &Crate<'_>, declarations: &Declarations, id: ItemId) -> Optio
 fn state_contracts(plan: &Plan<'_>, all: &[Foreign]) -> Option<(ItemPath, Module)> {
     let (mut contracts, mut has_any) = (statements::module_for_any_target(), false);
     for it in all {
-        if it.item().0.is_some()
+        if let Some((_, bytes)) = &it.item().0
+            && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+            && !matches!(crossing.role(), Role::Entry)
             && let Some(contract) = plan.contract(it.id(), Offer::Plain)
         {
             let ty = statements::logic("FunctionContract");

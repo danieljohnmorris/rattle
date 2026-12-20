@@ -230,6 +230,11 @@ pub fn adr(rd: u32, delta_bytes: i64) -> u32 {
     (lo << 29) | 0x1000_0000 | (hi << 5) | (rd & 31)
 }
 
+/// `ADRP Xd, #0` (for relocatable ELF `R_AARCH64_ADR_PREL_PG_HI21`).
+pub fn adrp(rd: u32) -> u32 {
+    0x9000_0000 | (rd & 31)
+}
+
 // ---- ALU register (64-bit)
 
 pub fn add_reg(rd: u32, rn: u32, rm: u32) -> u32 {

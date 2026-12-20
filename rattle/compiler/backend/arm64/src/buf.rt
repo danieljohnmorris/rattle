@@ -24,6 +24,8 @@ pub const KIND_LOCAL: u8 = 5;
 pub const KIND_RUNTIME: u8 = 6;
 pub const KIND_SYSCALL: u8 = 7;
 pub const KIND_FOREIGN_ADAPTER: u8 = 8;
+pub const KIND_EXPORT_TRAMPOLINE: u8 = 9;
+pub const KIND_IMPORT_SYM: u8 = 10;
 
 /// Built-in runtime routine IDs (used with `KIND_RUNTIME`).
 pub const RT_START: u64 = 1;
@@ -38,6 +40,8 @@ pub const RT_SPAWN: u64 = 9;
 pub const RT_SETTINGS: u64 = 10;
 pub const RT_IGNORE_ACTION: u64 = 11;
 pub const RT_BOUNDS: u64 = 12; // static_item 2001 (argv/envp bounds, 48 bytes)
+pub const RT_LIB_INIT: u64 = 13;
+pub const RT_LIB_INIT_STATE: u64 = 14;
 
 /// Markers resolved directly from Mach-O section directory offsets.
 pub const MARKER_POINTERS_START: u64 = 100;
@@ -46,6 +50,7 @@ pub const MARKER_IMPORTS_START: u64 = 102;
 pub const MARKER_LOCALS_START: u64 = 103;
 pub const MARKER_LOCALS_SIZE: u64 = 104;
 pub const MARKER_START_OFF: u64 = 105;
+pub const MARKER_LIB_INIT_OFF: u64 = 106;
 
 #[derive(Clone, Copy)]
 pub enum FixupKind {
@@ -53,6 +58,10 @@ pub enum FixupKind {
     Branch { link: bool },
     /// Patch `movz rd, #lo; movk rd, #hi, lsl #16` at `word_idx`..`word_idx+2` with `item_offset + addend`.
     U32Offset { rd: u32, addend: u64 },
+    /// Relocatable ELF `ADRP rd, sym; ADD rd, rd, :lo12:sym` pair at `word_idx`..`word_idx+2`.
+    AdrpAdd { rd: u32, addend: u64 },
+    /// Relocatable ELF `BL ext_sym` (`R_AARCH64_CALL26`) at `word_idx`.
+    CallExt,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +98,9 @@ pub struct CodeBuf {
     labels: Vec<Option<usize>>,
     patches: Vec<BranchPatch>,
     pub short_branches: bool,
+    /// When true (relocatable ELF `.o` / `.a`), `load_item_addr` emits `ADRP + ADD` relocations
+    /// and `call_import` emits `BL` (`R_AARCH64_CALL26`) instead of `BASE_REG`-relative offsets.
+    pub relocatable: bool,
     /// FP - SP inside an ordinary function. Zero in hand-written runtime code.
     pub frame: u64,
     /// A label can have other incoming edges. Never forward across one.
@@ -106,6 +118,7 @@ impl CodeBuf {
             labels: Vec::new(),
             patches: Vec::new(),
             short_branches: false,
+            relocatable: false,
             frame: 0,
             after_label: 0,
             escaped: Vec::new(),
@@ -257,10 +270,22 @@ impl CodeBuf {
         });
     }
 
-    /// Fixed 12-byte load of `BaseReg + item_offset + addend` into `rd`.
+    /// Fixed 12-byte load of `BaseReg + item_offset + addend` into `rd` (or 8-byte PC-relative
+    /// `ADRP + ADD` pair in relocatable ELF `.o` mode).
     pub fn load_item_addr(&mut self, rd: u32, target: ItemKey, addend: u64) {
-        self.load_item_offset(rd, target, addend);
-        self.emit(add_reg(rd, BASE_REG, rd));
+        if self.relocatable {
+            let word_idx = self.words.len();
+            self.emit(adrp(rd));
+            self.emit(add_imm(rd, rd, 0));
+            self.fixups.push(Fixup {
+                word_idx,
+                target,
+                kind: FixupKind::AdrpAdd { rd, addend },
+            });
+        } else {
+            self.load_item_offset(rd, target, addend);
+            self.emit(add_reg(rd, BASE_REG, rd));
+        }
     }
 
     fn branch_to(&mut self, target: ItemKey, link: bool) {
@@ -282,9 +307,23 @@ impl CodeBuf {
         self.branch_to(target, true);
     }
 
-    /// Call Mach-O GOT import slot `slot` via `BaseReg + imports_start + 8 * slot`.
+    /// Call GOT import slot `slot` via `BaseReg + imports_start + 8 * slot` (or `BL ext_sym` in relocatable ELF mode).
     /// Preserves X0..X7 and all callee-saved registers; uses X16 as scratch.
     pub fn call_import(&mut self, slot: u32) {
+        if self.relocatable {
+            let word_idx = self.words.len();
+            self.emit(bl_rel(0));
+            self.fixups.push(Fixup {
+                word_idx,
+                target: ItemKey {
+                    kind: KIND_IMPORT_SYM,
+                    id: slot as u64,
+                    extra: 0,
+                },
+                kind: FixupKind::CallExt,
+            });
+            return;
+        }
         let imports_key = ItemKey {
             kind: KIND_RUNTIME,
             id: MARKER_IMPORTS_START,

@@ -132,6 +132,87 @@ pub fn is_verified(
     proof.into_record()
 }
 
+/// Defines header, loading, code-matching, cross-crate import-satisfaction, distinct-ID,
+/// and `Send`/`Sync` rule-agreement checks in `program` for a formally proved library crate
+/// that exports `extern "C"` functions without a `main`.
+#[never_panics]
+pub fn check_library_links(program: &mut Module, theorems: &[&Theorem], host: &Host) {
+    program.unfold(ItemPath::root("RattleLinux").child("Proofs"), "call_table");
+
+    let (limits, mut crates) = (host.limits, places_of(theorems));
+    if host.has_stand_ins() {
+        define_typed_crates(program, "linked_crates", &crates, limits);
+        crates.push(Place {
+            krate: STAND_INS,
+            lower: None,
+        });
+    }
+    check_headers(program, &crates, limits);
+
+    let loads_ty = staged("Launching", "LoadsWithInputs")
+        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(
+            cite("RattleGuarantees", "Crates", "link")
+                .apply(target())
+                .apply(quote_limits(limits))
+                .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
+                .apply(linked_code(host)),
+        );
+    program.define_opaque("library_loads", loads_ty, loads(&crates, host), None);
+
+    let main_ty = cite("RattleDescriptions", "Program", "MainContract")
+        .at_levels(vec![antt::Level::number(0), antt::Level::number(0)]);
+    program.define("library_main", main_ty, library_main_contract(), None);
+
+    let mut linked = Vec::new();
+    for &theorem in theorems {
+        let found = on_linux(staged("Staged", "AreExportedBy"), host)
+            .apply(staged_crates(&linked))
+            .apply(Term::project(own(&name_for(theorem, "crate")), "imports"));
+        by_refl(program, &name_for(theorem, "imports"), found);
+        linked.push(theorem);
+    }
+    by_refl(
+        program,
+        "have_the_code",
+        of_library("HaveTheCode", &linked, host).apply(linked_code(host)),
+    );
+    by_refl(
+        program,
+        "ids_are_apart",
+        staged("Staged", "IdsAreApart").apply(staged_crates(&linked)),
+    );
+    by_refl(
+        program,
+        "rules_agree",
+        of_library("RulesAgree", &linked, host),
+    );
+}
+
+#[never_panics]
+fn library_main_contract() -> Term {
+    let wanted = Named::new()
+        .with("is_total", cite("std", "Bool", "false"))
+        .with("may_panic", cite("std", "Bool", "false"))
+        .with("limit", cite("std", "Option", "none"));
+    Named::new()
+        .with("id", Term::Number(0))
+        .with("wanted", wanted.into_record())
+        .with("clauses", cite("RattleDescriptions", "Program", "unconfined"))
+        .into_record()
+}
+
+#[never_panics]
+fn of_library(name: &str, linked: &[&Theorem], host: &Host) -> Term {
+    let module = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("Staged")
+        .child("Program");
+    on_linux(Term::global(&module, name), host)
+        .apply(staged_crates(linked))
+        .apply(own("library_main"))
+}
+
 #[never_panics]
 fn from_headers(lemma: &str, crates: &[Place<'_>], limits: CompilationConfig) -> Term {
     with_loader(lemma, limits)

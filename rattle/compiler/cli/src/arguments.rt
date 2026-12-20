@@ -91,6 +91,8 @@ options:
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
+  --crate-type KIND         output artifact kind: bin (default), cdylib (.so / .dylib), or staticlib (.a)
+  --soname NAME             shared library soname (Linux DT_SONAME) or install name (macOS LC_ID_DYLIB)
 
 options of build, object and verdict, which by default make a dev build. That specializes generic
 code, inlines small functions and allocates registers, and compiles quickly:
@@ -189,6 +191,13 @@ pub enum Arm64Cpu {
     Armv81Lse,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CrateType {
+    Bin,
+    Cdylib,
+    Staticlib,
+}
+
 /// How much to optimize. Each names a preset of the backend's `Config`.
 #[derive(Clone, Copy)]
 pub enum Level {
@@ -254,6 +263,8 @@ pub struct Arguments<'a> {
     pub target: Target,
     pub cpu: Option<Arm64Cpu>,
     pub dynamic_linker: Option<&'a str>,
+    pub crate_type: CrateType,
+    pub soname: Option<&'a str>,
 }
 
 impl<'a> Arguments<'a> {
@@ -313,6 +324,8 @@ impl<'a> Arguments<'a> {
             target: Target::Arm64Macos,
             cpu: None,
             dynamic_linker: None,
+            crate_type: CrateType::Bin,
+            soname: None,
         };
 
         let mut allows_unproved = false;
@@ -374,6 +387,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
         arguments.check_image()?;
+        arguments.check_crate_type()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
         arguments.check_cpu()?;
@@ -525,6 +539,32 @@ impl<'a> Arguments<'a> {
         }
         if self.is_incremental && is_o3 {
             return Err(String::from("error: `-O3` takes neither `--incremental` nor `--watch`"));
+        }
+        Ok(())
+    }
+
+    fn check_crate_type(&self) -> Result<(), String> {
+        if !matches!(self.crate_type, CrateType::Bin) {
+            if !matches!(self.step, Step::Build | Step::Arm64Link | Step::Verdict) {
+                return Err(String::from(
+                    "error: only `build`, `arm64-link` and `verdict` take `--crate-type`",
+                ));
+            }
+            if self.is_incremental {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` takes neither `--incremental` nor `--watch`",
+                ));
+            }
+            if matches!(self.target, Target::X86_64Linux) {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
+                ));
+            }
+        }
+        if self.soname.is_some() && !matches!(self.crate_type, CrateType::Cdylib) {
+            return Err(String::from(
+                "error: `--soname` requires `--crate-type cdylib`",
+            ));
         }
         Ok(())
     }
@@ -691,6 +731,8 @@ impl<'a> Arguments<'a> {
             "--target" => self.target = parse_target(value)?,
             "--cpu" => self.cpu = Some(parse_cpu(value)?),
             "--dynamic-linker" => self.dynamic_linker = Some(value),
+            "--crate-type" => self.crate_type = parse_crate_type(value)?,
+            "--soname" => self.soname = Some(value),
             _ => set_effort(&mut self.effort, option, value)?,
         }
         Ok(())
@@ -928,6 +970,36 @@ fn parse_cpu(word: &str) -> Result<Arm64Cpu, String> {
     }
 }
 
+fn parse_crate_type(word: &str) -> Result<CrateType, String> {
+    match word {
+        "bin" => Ok(CrateType::Bin),
+        "cdylib" => Ok(CrateType::Cdylib),
+        "staticlib" => Ok(CrateType::Staticlib),
+        _ => Err(format!(
+            "error: unknown crate type `{word}` (expected `bin`, `cdylib`, or `staticlib`)"
+        )),
+    }
+}
+
+/// Effective soname (Linux `DT_SONAME` basename) or install name (macOS `LC_ID_DYLIB`) for `cdylib`.
+pub fn effective_soname<'a>(arguments: &'a Arguments<'a>) -> Option<&'a str> {
+    if !matches!(arguments.crate_type, CrateType::Cdylib) {
+        return None;
+    }
+    if let Some(name) = arguments.soname {
+        return Some(name);
+    }
+    match arguments.target {
+        Target::Arm64Linux => Some(
+            arguments
+                .output
+                .rsplit_once('/')
+                .map_or(arguments.output, |(_, base)| base),
+        ),
+        Target::Arm64Macos => Some(arguments.output),
+        Target::X86_64Linux => None,
+    }
+}
 fn parse_size(word: &str) -> Result<u64, String> {
     match word.parse::<u64>() {
         Ok(size) => Ok(size),
