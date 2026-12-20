@@ -144,8 +144,8 @@ def cmd_build(args: argparse.Namespace) -> None:
         cmd += ["--library-crates", lib_crates]
     if getattr(args, "cpu", None):
         cmd += ["--cpu", args.cpu]
-    if getattr(args, "image", None):
-        cmd += ["--image", args.image]
+    for img in getattr(args, "image", []) or []:
+        cmd += ["--image", img]
     if getattr(args, "dynamic_linker", None):
         cmd += ["--dynamic-linker", args.dynamic_linker]
     cmd += specs
@@ -167,8 +167,8 @@ def cmd_prove(args: argparse.Namespace) -> None:
         cmd += ["--crate-name", args.crate_name]
     if getattr(args, "cpu", None):
         cmd += ["--cpu", args.cpu]
-    if getattr(args, "image", None):
-        cmd += ["--image", args.image]
+    for img in getattr(args, "image", []) or []:
+        cmd += ["--image", img]
     if getattr(args, "dynamic_linker", None):
         cmd += ["--dynamic-linker", args.dynamic_linker]
     for ax in getattr(args, "axiom", []):
@@ -322,7 +322,7 @@ def main() -> None:
     pb.add_argument("--profile", choices=["minimal", "core", "bare", "std"], default="std")
     pb.add_argument("--target", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"], default="arm64-macos")
     pb.add_argument("--cpu", choices=["armv8.0-a", "armv8.1-lse"], default=None, help="ARM64 atomic ISA profile (default: armv8.0-a on Linux, armv8.1-lse on macOS)")
-    pb.add_argument("--image", default=None, help="Foreign shared library to dynamically link (dylib on macOS, .so on aarch64-linux)")
+    pb.add_argument("--image", action="append", default=[], help="Foreign shared library to dynamically link (repeatable on ARM64 targets)")
     pb.add_argument("--dynamic-linker", default=None, help="ELF PT_INTERP dynamic linker path on aarch64-linux (e.g. /lib/ld-musl-aarch64.so.1)")
     pb.add_argument("--crate-name", default=None)
     pb.add_argument("-j", "--jobs", type=int, default=8)
@@ -334,7 +334,7 @@ def main() -> None:
     pp.add_argument("input", help="Path to standalone .rt program")
     pp.add_argument("-o", "--output", required=True, help="Output verified executable path")
     pp.add_argument("--proof", action="append", default=[], help="AnTT proof file (e.g. Lib.antt=/path/to/proofs.antt)")
-    pp.add_argument("--image", default=None, help="Foreign shared library for conditional verdicts")
+    pp.add_argument("--image", action="append", default=[], help="Foreign shared library for conditional verdicts (repeatable on ARM64 targets)")
     pp.add_argument("--dynamic-linker", default=None, help="ELF PT_INTERP dynamic linker path on aarch64-linux")
     pp.add_argument("--axiom", action="append", default=[], help="Foreign axiom path (e.g. crate::* or crate::fn_name)")
     pp.add_argument("--target", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"], default="arm64-macos")

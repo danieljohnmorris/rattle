@@ -43,10 +43,10 @@ fn run() -> Result<(), String> {
     let crate_name = args.get(0).map(|s| s.as_str()).unwrap_or("");
     let output = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let dylib_arg = args.get(2).map(|s| s.as_str()).unwrap_or("none");
-    let foreign_dylib = if dylib_arg == "none" || dylib_arg == "-" {
-        None
+    let foreign_dylibs: Vec<&str> = if dylib_arg == "none" || dylib_arg == "-" {
+        Vec::new()
     } else {
-        Some(dylib_arg)
+        vec![dylib_arg]
     };
     let limits = CompilationConfig::default();
 
@@ -71,7 +71,7 @@ fn run() -> Result<(), String> {
         i = i.wrapping_add(1);
     }
 
-    let image = arm64_macos::compile_program(&units, crate_name, foreign_dylib, limits)?;
+    let image = arm64_macos::compile_program(&units, crate_name, &foreign_dylibs, limits)?;
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)

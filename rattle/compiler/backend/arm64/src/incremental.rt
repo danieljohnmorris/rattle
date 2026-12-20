@@ -23,7 +23,7 @@ use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
 use crate::runtime::{self, rt_key};
-use crate::{Arm64Cpu, Arm64Os, align_up, extract_crossing, is_all_zero, push_u64_le};
+use crate::{Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le};
 use base::ItemId;
 use codegen::Unit;
 use foreign::{Crossing, Role};
@@ -1244,11 +1244,11 @@ impl Arm64Incremental {
         &mut self,
         units: &[Arc<Unit>],
         main_crate: &str,
-        foreign_dylib: Option<&str>,
+        foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         self.sync_crates(units);
-        let outcome = self.link_round(main_crate, foreign_dylib, dynamic_linker);
+        let outcome = self.link_round(main_crate, foreign_dylibs, dynamic_linker);
         match outcome {
             Ok(Some(bytes)) => Ok(bytes),
             Ok(None) => {
@@ -1257,7 +1257,7 @@ impl Arm64Incremental {
                 self.func_cache.clear();
                 self.syscall_cache.clear();
                 self.adapter_cache.clear();
-                match self.link_round(main_crate, foreign_dylib, dynamic_linker)? {
+                match self.link_round(main_crate, foreign_dylibs, dynamic_linker)? {
                     Some(bytes) => Ok(bytes),
                     None => Err(String::from("arm64: text image exceeds branch range")),
                 }
@@ -1271,7 +1271,7 @@ impl Arm64Incremental {
     fn link_round(
         &mut self,
         main_crate: &str,
-        foreign_dylib: Option<&str>,
+        foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
     ) -> Result<Option<Vec<u8>>, String> {
         let is_linux = matches!(self.os, Arm64Os::Linux);
@@ -1280,6 +1280,7 @@ impl Arm64Incremental {
             linux_elf::detect_libc(dynamic_linker),
             linux_elf::LinuxLibc::Bionic
         );
+        let dedup_dylibs = dedup_non_empty(foreign_dylibs);
         let short_branches = self.short_branches;
 
         let main_id = ItemId::root(main_crate).child("main");
@@ -1292,7 +1293,7 @@ impl Arm64Incremental {
         let mut linux_imports: Vec<String> = Vec::new();
         let mut foreign_got_by_sym: HashMap<String, u32> = HashMap::new();
         let mut uses_foreign_dylib = false;
-        let mut linux_dynamic = is_linux && (foreign_dylib.is_some() || dynamic_linker.is_some());
+        let mut linux_dynamic = is_linux && (!dedup_dylibs.is_empty() || dynamic_linker.is_some());
 
         let mut i: usize = 0;
         if is_linux {
@@ -1729,13 +1730,13 @@ impl Arm64Incremental {
                     };
                     let got_slot = if is_linux {
                         linux_dynamic = true;
-                        if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
+                        if matches!(crossing.role(), Role::ShimImport) && dedup_dylibs.is_empty() {
                             return Err(format!(
                                 "error: foreign function `{}` requires `--image <shared-library>`",
                                 crossing.name().as_str()
                             ));
                         }
-                        if foreign_dylib.is_some() {
+                        if !dedup_dylibs.is_empty() {
                             uses_foreign_dylib = true;
                         }
                         let linux_sym = String::from(sym.as_str());
@@ -1753,16 +1754,20 @@ impl Arm64Incremental {
                             slot
                         } else {
                             let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                                || foreign_dylib.is_some();
+                                || !dedup_dylibs.is_empty();
                             let ordinal: u8 = if needs_dylib {
-                                if foreign_dylib.is_none() {
+                                if dedup_dylibs.is_empty() {
                                     return Err(format!(
                                         "error: foreign function `{}` requires `--image <dylib>`",
                                         crossing.name().as_str()
                                     ));
                                 }
                                 uses_foreign_dylib = true;
-                                2
+                                if dedup_dylibs.len() > 1 {
+                                    0xFE
+                                } else {
+                                    2
+                                }
                             } else {
                                 1
                             };
@@ -1926,10 +1931,10 @@ impl Arm64Incremental {
         let mut linux_dyn_plan: Option<linux_elf::DynamicPlan> = None;
         let layout = if is_linux {
             if linux_dynamic {
-                let active_linux_lib = if uses_foreign_dylib || foreign_dylib.is_some() {
-                    foreign_dylib
+                let active_linux_libs: &[&str] = if uses_foreign_dylib || !dedup_dylibs.is_empty() {
+                    dedup_dylibs.as_slice()
                 } else {
-                    None
+                    &[]
                 };
                 let (l, plan) = linux_elf::compute_dynamic_layout(
                     pointers_len,
@@ -1939,7 +1944,7 @@ impl Arm64Incremental {
                     bss_size,
                     locals_size,
                     &linux_imports,
-                    active_linux_lib,
+                    active_linux_libs,
                     dynamic_linker,
                 );
                 linux_dyn_plan = Some(plan);
@@ -2201,10 +2206,10 @@ impl Arm64Incremental {
             return Ok(Some(image));
         }
 
-        let active_dylib = if uses_foreign_dylib {
-            foreign_dylib
+        let active_dylibs: &[&str] = if uses_foreign_dylib {
+            dedup_dylibs.as_slice()
         } else {
-            None
+            &[]
         };
         let image = macho::emit_executable(
             layout,
@@ -2214,8 +2219,8 @@ impl Arm64Incremental {
             &text_bytes,
             &data_bytes,
             &imports,
-            active_dylib,
-        );
+            active_dylibs,
+        )?;
         Ok(Some(image))
     }
 }

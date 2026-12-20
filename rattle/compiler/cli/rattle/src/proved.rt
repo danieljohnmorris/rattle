@@ -51,7 +51,7 @@ pub fn write_executable(
             limits: verdict.limits(),
             runtime: config,
         };
-        let image = arm64_image(os, arguments, program, None, pool)?;
+        let image = arm64_image(os, arguments, program, &[], pool)?;
         return disk::write_executable_bytes(arguments.output, &image);
     }
     let bytes = executable(arguments, verdict, config, pool)?;
@@ -74,10 +74,10 @@ pub fn arm64_image(
     os: arm64_macos::Arm64Os,
     arguments: &Arguments<'_>,
     program: Program<'_>,
-    dylib: Option<&str>,
+    dylibs: &[&str],
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
-    arm64_image_with_crossings(os, arguments, program, &[], dylib, pool)
+    arm64_image_with_crossings(os, arguments, program, &[], dylibs, pool)
 }
 
 #[never_panics]
@@ -87,7 +87,7 @@ pub fn arm64_image_with_crossings(
     arguments: &Arguments<'_>,
     program: Program<'_>,
     extra_crossings: &[&arm64_macos::Crossing],
-    dylib: Option<&str>,
+    dylibs: &[&str],
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
     let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
@@ -115,7 +115,7 @@ pub fn arm64_image_with_crossings(
         program.crates,
         extra_crossings,
         arguments.crate_name,
-        dylib,
+        dylibs,
         arguments.dynamic_linker,
         program.limits,
     )

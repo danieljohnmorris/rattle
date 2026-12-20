@@ -52,7 +52,7 @@ pub fn write_executable(
             arguments,
             program,
             &crossings,
-            arguments.image,
+            &arguments.images,
             pool,
         )?;
         ids.with_own()?;
@@ -88,7 +88,7 @@ fn executable(
     verdict: &ConditionalVerdict,
     pool: &Pool,
 ) -> Result<Rope, String> {
-    let Some(path) = arguments.image else {
+    let Some(path) = arguments.single_image() else {
         return Err(String::from("error: expected an `--image`"));
     };
     let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;

@@ -1,0 +1,51 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end test for repeatable `--image <lib>` across `arm64-macos` and `aarch64-linux`.
+//! Calls functions from two independent foreign shared libraries (`libalpha` + `libbeta`)
+//! alongside `libc`/`libSystem` `abs`.
+
+#![targets("x86_64-linux")]
+
+use std::ffi::c_int;
+use std::io::Write;
+use std::process::ExitCode;
+
+unsafe extern "C" {
+    // From libalpha
+    safe fn alpha_mix(a: i64, b: i64) -> i64;
+    safe fn alpha_scale(x: f64) -> f64;
+
+    // From libbeta
+    safe fn beta_fold(x: i64, y: i64, z: i64) -> i64;
+    safe fn beta_tag(v: i32) -> i32;
+
+    // From libc / libSystem
+    safe fn abs(v: c_int) -> c_int;
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let mix = alpha_mix(3, 4);
+    if mix != 25 {
+        return ExitCode::from(1);
+    }
+    let scaled = alpha_scale(4.0);
+    if scaled != 6.0 {
+        return ExitCode::from(2);
+    }
+    let fold = beta_fold(12, 8, 5);
+    if fold != 19 {
+        return ExitCode::from(3);
+    }
+    let tag = beta_tag(42);
+    if tag != 142 {
+        return ExitCode::from(4);
+    }
+    if abs(-77) != 77 {
+        return ExitCode::from(5);
+    }
+    let line = format!("multi_image ok: mix={mix} fold={fold} scale={} tag={tag}\n", scaled as i64);
+    let _ = std::io::stdout().write_all(line.as_bytes());
+    ExitCode::SUCCESS
+}

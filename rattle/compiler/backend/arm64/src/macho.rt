@@ -392,8 +392,8 @@ pub fn emit_executable(
     text: &[u8],
     data: &[u8],
     imports: &[DylibImport],
-    foreign_dylib: Option<&str>,
-) -> Vec<u8> {
+    foreign_dylibs: &[&str],
+) -> Result<Vec<u8>, String> {
     let imports_page = build_imports_page(imports.len());
     let fixups = build_fixups(imports, layout.imports_start);
     let exports_bytes: [u8; 8] = [0; 8];
@@ -475,8 +475,12 @@ pub fn emit_executable(
     lcs.push(lc_build_version());
     lcs.push(lc_main(entry_offset));
     lcs.push(lc_load_dylib("/usr/lib/libSystem.B.dylib"));
-    if let Some(dylib_path) = foreign_dylib {
-        lcs.push(lc_load_dylib(dylib_path));
+    let mut di: usize = 0;
+    while di < foreign_dylibs.len() {
+        if let Some(&dylib_path) = foreign_dylibs.get(di) {
+            lcs.push(lc_load_dylib(dylib_path));
+        }
+        di = di.wrapping_add(1);
     }
     lcs.push(lc_linkedit_data(0x1D, code_sig_off as u32, code_sig_size as u32)); // LC_CODE_SIGNATURE
 
@@ -487,6 +491,11 @@ pub fn emit_executable(
             lc_all.extend_from_slice(lc);
         }
         i = i.wrapping_add(1);
+    }
+    if 32usize.wrapping_add(lc_all.len()) > PAGE_SIZE as usize {
+        return Err(String::from(
+            "arm64: Mach-O load commands exceed 16 KiB header page",
+        ));
     }
 
     let mut out = Vec::with_capacity(total_file_size as usize);
@@ -530,5 +539,5 @@ pub fn emit_executable(
     // Embedded ad-hoc Apple Silicon LC_CODE_SIGNATURE (zero external codesign needed!)
     let sig = sha256::build_code_signature(&out, code_sig_off, layout.imports_start);
     out.extend_from_slice(&sig);
-    out
+    Ok(out)
 }

@@ -219,7 +219,7 @@ pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> 
         cpu,
         &units,
         arguments.crate_name,
-        arguments.image,
+        &arguments.images,
         arguments.dynamic_linker,
         limits,
     )?;
@@ -241,7 +241,7 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
-    if let Some(path) = arguments.image {
+    if let Some(path) = arguments.single_image() {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
