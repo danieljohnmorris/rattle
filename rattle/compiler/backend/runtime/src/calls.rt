@@ -312,8 +312,8 @@ pub const CALLS: &[(&str, u16, u8)] = &[
 
 /// Unvetted Linux system calls that are intentionally excluded from `RattleLinux.SystemCalls.allowed`
 /// (see `logic/linux/calls/src/Calls.antt` `left_out`, as they spawn or replace processes, map raw file
-/// descriptors or create shared kernel rings). Linked ONLY by `runtime::unproved_object` (`--unproved`
-/// builds), never by proved `runtime::object`.
+/// descriptors, create shared kernel rings, or change open file status flags). Linked ONLY by
+/// `runtime::unproved_object` (`--unproved` builds), never by proved `runtime::object`.
 pub const UNPROVED_CALLS: &[(&str, u16, u8)] = &[
     ("fork", 57, 0),
     ("execve", 59, 0),

@@ -502,13 +502,13 @@ pub fn emit_spawn() -> CodeBuf {
 
 // ---- Syscall adapters
 
-/// Remap x86-64 `O_*` flags in `X2` to `aarch64` Linux `O_*` flags:
+/// Remap x86-64 `O_*` flags in `reg` <-> `aarch64` Linux `O_*` flags (self-inverse):
 /// - x86 `O_DIRECT` (0x4000)    <-> aarch64 `O_DIRECTORY` (0x4000)
 /// - x86 `O_LARGEFILE` (0x8000) <-> aarch64 `O_NOFOLLOW`  (0x8000)
 /// - x86 `O_DIRECTORY` (0x10000)<-> aarch64 `O_DIRECT`    (0x10000)
 /// - x86 `O_NOFOLLOW` (0x20000) <-> aarch64 `O_LARGEFILE` (0x20000)
-fn remap_open_flags_x2(b: &mut CodeBuf) {
-    b.emit(uxt(Width::B32, X9, X2));
+fn remap_open_flags(b: &mut CodeBuf, reg: u32) {
+    b.emit(uxt(Width::B32, X9, reg));
     b.load_imm(X10, 0xFFFC_3FFF);
     b.emit(and_reg(X10, X9, X10)); // keep all identical bits
     b.emit(movz(X11, 0xC000, 0));
@@ -518,7 +518,7 @@ fn remap_open_flags_x2(b: &mut CodeBuf) {
     b.emit(movz(X11, 3, 1)); // 0x30000
     b.emit(and_reg(X11, X9, X11));
     b.emit(lsr_imm(X11, X11, 2)); // bits 16..17 -> bits 14..15
-    b.emit(orr_reg(X2, X10, X11));
+    b.emit(orr_reg(reg, X10, X11));
 }
 
 /// Repack 128-byte Linux `aarch64` (`asm-generic`) `struct stat` at `X19`
@@ -646,7 +646,7 @@ fn lookup_direct_syscall(name: &str) -> Option<u32> {
     if name.starts_with("getsockopt_") {
         return Some(SYS_GETSOCKOPT);
     }
-    if name.starts_with("fcntl_") {
+    if name.starts_with("fcntl_") && name != "fcntl_getfl" && name != "fcntl_setfl" {
         return Some(SYS_FCNTL);
     }
     if name.starts_with("ioctl_") {
@@ -774,20 +774,34 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
             emit_svc(&mut b, SYS_WRITE);
             b.emit(RET);
         }
-        // ---- open / openat with x86_64 -> aarch64 O_* flag remapping
+        // ---- open / openat / fcntl_getfl / fcntl_setfl with x86_64 <-> aarch64 O_* flag remapping
         "open" => {
             b.emit(mov_reg(X3, X2));
             b.emit(mov_reg(X2, X1));
             b.emit(mov_reg(X1, X0));
             load_at_fdcwd(&mut b, X0);
-            remap_open_flags_x2(&mut b);
+            remap_open_flags(&mut b, X2);
             emit_svc(&mut b, SYS_OPENAT);
             b.emit(RET);
         }
         "openat" => {
             b.emit(sxt(Width::B32, X0, X0));
-            remap_open_flags_x2(&mut b);
+            remap_open_flags(&mut b, X2);
             emit_svc(&mut b, SYS_OPENAT);
+            b.emit(RET);
+        }
+        "fcntl_getfl" => {
+            let done = b.new_label();
+            emit_svc(&mut b, SYS_FCNTL);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, done);
+            remap_open_flags(&mut b, X0);
+            b.bind(done);
+            b.emit(RET);
+        }
+        "fcntl_setfl" => {
+            remap_open_flags(&mut b, X2);
+            emit_svc(&mut b, SYS_FCNTL);
             b.emit(RET);
         }
         // ---- stat family: 128-byte aarch64 -> 144-byte x86_64 layout repack

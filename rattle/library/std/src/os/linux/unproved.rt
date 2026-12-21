@@ -1,8 +1,9 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! System calls that start or replace a process, map a file or share a ring with the kernel. The logic has no
-//! model of them, so a program that reaches one gets no verdict.
+//! System calls that start or replace a process, map a file, share a ring with the kernel, or
+//! change open file status flags. The logic has no model of them, so a program that reaches one
+//! gets no verdict.
 
 mod raw {
     #[system_call = "execve"]

@@ -514,6 +514,11 @@ fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
     let no_in = b.new_label();
     let no_out = b.new_label();
     let have_changes = b.new_label();
+    let two_changes = b.new_label();
+    let rb_read = b.new_label();
+    let rb_write = b.new_label();
+    let ret_rcpt_err_from_x22 = b.new_label();
+    let ret_rcpt_err = b.new_label();
     let done = b.new_label();
 
     // [SP+0..64):   ch[2] (two 32-byte kevents)
@@ -552,6 +557,11 @@ fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
         b.emit(str_uoff(Width::B32, XZR, SP, 11));
         b.emit(str_uoff(Width::B64, XZR, SP, 6));
         b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+        // Pre-populate receipt data with ENOENT (2) so a short kevent return never reads garbage.
+        b.emit(movz(X9, 2, 0));
+        b.emit(str_uoff(Width::B64, X9, SP, 10)); // rcpt[0].data
+        b.emit(str_uoff(Width::B64, X9, SP, 14)); // rcpt[1].data
 
         b.emit(mov_reg(X0, X19));
         b.emit(mov_sp(X1, SP));
@@ -642,6 +652,8 @@ fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
     b.emit(str_uoff(Width::B64, X10, X13, 3));
     b.emit(movz(X14, 1, 0));
     b.bind(have_changes);
+    b.emit(cmp_imm(X14, 2));
+    b.b_cond(Cond::Eq, two_changes);
 
     b.emit(mov_reg(X0, X19));
     b.emit(mov_sp(X1, SP));
@@ -651,6 +663,71 @@ fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
     b.emit(movz(X5, 0, 0));
     b.call_import(IMP_KEVENT);
     b.emit(sxt(Width::B32, X0, X0));
+    b.b(posix_err);
+
+    // When registering both EVFILT_READ and EVFILT_WRITE, request EV_RECEIPT so a partial
+    // failure (one filter installed, the other rejected) rolls back the installed filter.
+    b.bind(two_changes);
+    b.emit(add_imm(X11, X11, 0x40)); // EV_RECEIPT (bit 6, clear in X11)
+    b.emit(str_uoff(Width::B16, X11, SP, 5));  // ch[0].flags
+    b.emit(str_uoff(Width::B16, X11, SP, 21)); // ch[1].flags
+    b.emit(movz(X9, 22, 0)); // EINVAL default in case kevent returns < 2 receipts
+    b.emit(str_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+    b.emit(str_uoff(Width::B64, X9, SP, 14));  // rcpt[1].data
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(movz(X2, 2, 0));
+    b.emit(add_imm(X3, SP, 64));
+    b.emit(movz(X4, 2, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, posix_err);
+
+    b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data (EVFILT_READ)
+    b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data (EVFILT_WRITE)
+    b.cbnz(X9, rb_write);
+    b.cbnz(X10, rb_read);
+    b.emit(movz(X0, 0, 0));
+    b.b(done);
+
+    // ch[0] (READ) succeeded and ch[1] (WRITE) failed: roll back READ, return -errno(ch[1]).
+    b.bind(rb_read);
+    b.emit(mov_reg(X22, X10));
+    b.emit(movz(X9, 0x0002, 0)); // EV_DELETE
+    b.emit(str_uoff(Width::B16, X9, SP, 5));
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(movz(X2, 1, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(mov_reg(X0, X22));
+    b.b(ret_rcpt_err);
+
+    // ch[0] (READ) failed: roll back WRITE if ch[1] succeeded, then return -errno(ch[0]).
+    b.bind(rb_write);
+    b.emit(mov_reg(X22, X9));
+    b.cbnz(X10, ret_rcpt_err_from_x22);
+    b.emit(movz(X9, 0x0002, 0)); // EV_DELETE
+    b.emit(str_uoff(Width::B16, X9, SP, 21));
+    b.emit(mov_reg(X0, X19));
+    b.emit(add_imm(X1, SP, 32));
+    b.emit(movz(X2, 1, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.bind(ret_rcpt_err_from_x22);
+    b.emit(mov_reg(X0, X22));
+
+    b.bind(ret_rcpt_err);
+    map_darwin_errno_x0(b);
+    b.emit(neg_reg(X0, X0));
+    b.b(done);
+
     b.bind(posix_err);
     check_posix_error(b);
     b.b(done);
@@ -704,10 +781,10 @@ fn emit_kqueue_wait(b: &mut CodeBuf) {
     b.emit(stp_off(X23, X24, SP, 6));
     b.emit(mov_sp(FP, SP));
 
-    b.cbz(X1, bad_ptr);
     b.emit(sxt(Width::B32, X2, X2));
     b.emit(cmp_imm(X2, 0));
     b.b_cond(Cond::Le, bad_max);
+    b.cbz(X1, bad_ptr);
     b.emit(movz(X9, 64, 0));
     b.emit(cmp_reg(X2, X9));
     b.emit(csel(X2, X9, X2, Cond::Gt));
@@ -1480,6 +1557,7 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
         CallKind::Kqueue1 => {
             let bad = b.new_label();
             let on_err = b.new_label();
+            let fcntl_err = b.new_label();
             let done = b.new_label();
             b.emit(sub_imm(SP, SP, 48));
             b.emit(stp_off(FP, LR, SP, 2));
@@ -1501,7 +1579,17 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
             b.emit(mov_reg(X0, X20));
             b.emit(movz(X1, 2, 0)); // F_SETFD
             b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, fcntl_err);
             b.emit(mov_reg(X0, X20));
+            b.b(done);
+            b.bind(fcntl_err);
+            check_posix_error(&mut b);
+            b.emit(mov_reg(X19, X0));
+            b.emit(mov_reg(X0, X20));
+            b.call_import(IMP_CLOSE);
+            b.emit(mov_reg(X0, X19));
             b.b(done);
             b.bind(on_err);
             check_posix_error(&mut b);
@@ -1551,6 +1639,11 @@ pub fn emit_syscall(name: &str) -> CodeBuf {
             b.emit(str_uoff(Width::B32, XZR, SP, 11));
             b.emit(str_uoff(Width::B64, XZR, SP, 6));
             b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+            // Pre-populate receipt data with ENOENT (2) so a short kevent return never reads garbage.
+            b.emit(movz(X9, 2, 0));
+            b.emit(str_uoff(Width::B64, X9, SP, 10)); // rcpt[0].data
+            b.emit(str_uoff(Width::B64, X9, SP, 14)); // rcpt[1].data
 
             b.emit(mov_sp(X1, SP));
             b.emit(movz(X2, 2, 0));
