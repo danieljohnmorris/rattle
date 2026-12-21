@@ -38,7 +38,7 @@ jobs:
       - name: Download the bootstrap compiler
         env:
           TAG: v0.1.4-arm64-macos
-          SHA256: ae72242612aa5ad8d2f1de34eff75f90ff650eef492658933acc55209da75dcf
+          SHA256: 9a5509aff0d32562e3c45ddf3293a9a030670eb198faaffacbdf5c41589b61a4
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/rattle.tar.gz" \
             "https://github.com/xymoxy/rattle/releases/download/$TAG/rattle-$TAG.tar.gz"
