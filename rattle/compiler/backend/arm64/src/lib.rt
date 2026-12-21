@@ -962,14 +962,10 @@ fn emit_program(
                             1
                         } else {
                             uses_foreign_dylib = true;
-                            if darwin_extra_dylibs.len() > 1 || darwin_has_libsystem {
-                                // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) resolves foreign symbols across
-                                // every loaded `--image` dylib (and libSystem when also requested).
-                                // Note: libSystem precedes user dylibs in flat-namespace search order.
-                                0xFE
-                            } else {
-                                2
-                            }
+                            // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) resolves foreign symbols across
+                            // every loaded `--image` dylib and libSystem consistently whether one
+                            // or multiple `--image` dylibs are given.
+                            0xFE
                         }
                     } else {
                         1

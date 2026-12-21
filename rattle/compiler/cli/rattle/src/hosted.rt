@@ -57,7 +57,7 @@ pub fn write_executable(
         )?;
         ids.with_own()?;
 
-        let list = axioms::list(verdict.imports(), logic_axioms);
+        let list = axioms::list(verdict.imports(), logic_axioms, &arguments.images);
         disk::note(list.trim_end())?;
         disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
         let written = disk::write_executable_bytes(arguments.output, &image);
@@ -72,7 +72,7 @@ pub fn write_executable(
     ids.with_own()?;
 
     // No executable is left without its list.
-    let list = axioms::list(verdict.imports(), logic_axioms);
+    let list = axioms::list(verdict.imports(), logic_axioms, &arguments.images);
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
     if let Err(message) = disk::write_executable(arguments.output, &bytes) {

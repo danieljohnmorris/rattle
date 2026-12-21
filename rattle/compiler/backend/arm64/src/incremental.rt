@@ -1771,11 +1771,7 @@ impl Arm64Incremental {
                                     1
                                 } else {
                                     uses_foreign_dylib = true;
-                                    if darwin_extra_dylibs.len() > 1 || darwin_has_libsystem {
-                                        0xFE
-                                    } else {
-                                        2
-                                    }
+                                    0xFE
                                 }
                             } else {
                                 1
