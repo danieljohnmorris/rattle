@@ -23,7 +23,7 @@ use crate::{Error, Prover, Theorem};
 use antt::{Fields, Module, Project, StoredInterface, Term};
 use base::{ItemId, Name};
 use codegen::{Named, Unit};
-use foreign::Crossing;
+use foreign::{Crossing, Role};
 use goals::Library;
 use limits::CompilationConfig;
 use mir::{BodyBuf, Function, List, PackedFunction, Statement};
@@ -180,6 +180,13 @@ fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
                 continue;
             }
             let (linkage, text) = it.item();
+            if let Some((_, bytes)) = linkage
+                && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+                && matches!(crossing.role(), Role::Entry)
+            {
+                // Local `extern "C" fn` exports are library entrypoints, not foreign imports.
+                continue;
+            }
             if linkage.is_some() && theorems.iter().any(|user| is_sliced_user(user, it.id())) {
                 let reason = Name::new("a sliced crate calls it");
                 errors.push(Error::NoAxiom(it.name().clone(), reason));

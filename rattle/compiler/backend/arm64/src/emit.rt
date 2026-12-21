@@ -2506,6 +2506,7 @@ pub fn compile_function(
     foreign_adapters: &HashSet<u64>,
     armv80_atomics: bool,
     short_branches: bool,
+    relocatable: bool,
 ) -> Result<CodeBuf, String> {
     let env = types
         .instantiate(&func.generics, generic_args)
@@ -2592,6 +2593,7 @@ pub fn compile_function(
 
     // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
     ctx.b.short_branches = short_branches;
+    ctx.b.relocatable = relocatable;
     let ok_stack = ctx.b.new_label();
     ctx.b.sub_const(X9, SP, frame_total.wrapping_add(16));
     ctx.b.emit(cmp_reg(X9, LIMIT_REG));

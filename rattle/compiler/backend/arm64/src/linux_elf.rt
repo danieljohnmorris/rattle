@@ -80,6 +80,7 @@ const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
+const DT_SONAME: u64 = 14;
 const DT_RUNPATH: u64 = 29;
 const DT_FLAGS: u64 = 30;
 const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -87,6 +88,30 @@ const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
 const DF_BIND_NOW: u64 = 0x8;
 const DF_1_NOW: u64 = 0x0000_0001;
 const DF_1_PIE: u64 = 0x0800_0000;
+
+/// ELF64 section header constants.
+const SHDR_SIZE: u64 = 64;
+const SHT_NULL: u32 = 0;
+const SHT_PROGBITS: u32 = 1;
+const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_HASH: u32 = 5;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_NOTE: u32 = 7;
+const SHT_NOBITS: u32 = 8;
+const SHT_DYNSYM: u32 = 11;
+
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+
+/// Exported C-ABI symbol metadata (used by `.so`, `.a`, and `.dylib` emitters).
+#[derive(Clone, Drop)]
+pub struct ExportedSymbol {
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+}
 
 /// AArch64 ELF relocation types.
 pub const R_AARCH64_GLOB_DAT: u64 = 1025;
@@ -858,6 +883,605 @@ pub fn emit_dynamic_executable(
     // .data (at least 16 bytes)
     out.extend_from_slice(data);
     pad_to(&mut out, total_file_size);
+
+    out
+}
+
+// ---- Shared Library (`.so`) ELF64 Emitter (`ET_DYN`, no `PT_INTERP`, no `DF_1_PIE`, full Shdr)
+
+#[partial]
+fn push_ehdr_with_shdr(
+    out: &mut Vec<u8>,
+    entry_offset: u64,
+    phnum: u16,
+    shoff: u64,
+    shnum: u16,
+    shstrndx: u16,
+) {
+    out.push(0x7F);
+    out.push(b'E');
+    out.push(b'L');
+    out.push(b'F');
+    out.push(2); // ELFCLASS64
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    out.push(0); // EI_ABIVERSION
+    let mut pad_i: usize = 0;
+    while pad_i < 7 {
+        out.push(0);
+        pad_i = pad_i.wrapping_add(1);
+    }
+    push_u16(out, ET_DYN);
+    push_u16(out, EM_AARCH64);
+    push_u32(out, 1);
+    push_u64(out, entry_offset);
+    push_u64(out, EHDR_SIZE);
+    push_u64(out, shoff);
+    push_u32(out, 0);
+    push_u16(out, EHDR_SIZE as u16);
+    push_u16(out, PHDR_SIZE as u16);
+    push_u16(out, phnum);
+    push_u16(out, SHDR_SIZE as u16);
+    push_u16(out, shnum);
+    push_u16(out, shstrndx);
+}
+
+fn push_shdr(
+    out: &mut Vec<u8>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) {
+    push_u32(out, sh_name);
+    push_u32(out, sh_type);
+    push_u64(out, sh_flags);
+    push_u64(out, sh_addr);
+    push_u64(out, sh_offset);
+    push_u64(out, sh_size);
+    push_u32(out, sh_link);
+    push_u32(out, sh_info);
+    push_u64(out, sh_addralign);
+    push_u64(out, sh_entsize);
+}
+
+/// Standard ELF SysV hash function.
+#[partial]
+fn elf_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    let mut i: usize = 0;
+    while i < name.len() {
+        let b = *name.get(i).unwrap_or(&0) as u32;
+        h = (h << 4).wrapping_add(b);
+        let g = h & 0xF000_0000;
+        if g != 0 {
+            h = h ^ (g >> 24);
+        }
+        h = h & !g;
+        i = i.wrapping_add(1);
+    }
+    h
+}
+
+/// Precomputed layout and string/hash metadata for an `aarch64-linux` shared library (`.so`).
+#[derive(Drop)]
+pub struct SharedPlan {
+    pub note_off: u64,
+    pub dynsym_off: u64,
+    pub dynsym_len: u64,
+    pub hash_off: u64,
+    pub hash_len: u64,
+    pub nbucket: usize,
+    pub nchain: usize,
+    pub dynstr_off: u64,
+    pub dynstr_len: u64,
+    pub rela_off: u64,
+    pub rela_len: u64,
+    pub rw_start: u64,
+    pub dynamic_size: u64,
+    pub import_count: usize,
+    pub dynstr_bytes: Vec<u8>,
+    pub import_name_offs: Vec<u32>,
+    pub export_name_offs: Vec<u32>,
+    pub soname_off: Option<u64>,
+    pub needed_offs: Vec<u64>,
+    pub runpath_off: Option<u64>,
+}
+
+/// Compute 64 KiB-aligned ELF64 shared library layout offsets and `.dynstr` / `.dynsym` / `.hash` sizes.
+#[partial]
+pub fn compute_shared_layout(
+    pointers_bytes: u64,
+    rodata_bytes: u64,
+    text_bytes: u64,
+    data_bytes: u64,
+    bss_bytes: u64,
+    locals_bytes: u64,
+    imports: &[String],
+    export_names: &[String],
+    foreign_libs: &[&str],
+    soname: Option<&str>,
+    libc: LinuxLibc,
+) -> (LayoutOffsets, SharedPlan) {
+    let (needed, runpath_dirs) = if imports.is_empty() && foreign_libs.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        resolve_needed_and_runpath(foreign_libs, libc)
+    };
+
+    let mut dynstr_bytes: Vec<u8> = Vec::new();
+    dynstr_bytes.push(0); // mandatory NUL at index 0
+
+    let soname_off = if let Some(sn) = soname {
+        if !sn.is_empty() {
+            let off = dynstr_bytes.len() as u64;
+            dynstr_bytes.extend_from_slice(sn.as_bytes());
+            dynstr_bytes.push(0);
+            Some(off)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut needed_offs: Vec<u64> = Vec::with_capacity(needed.len());
+    let mut i: usize = 0;
+    while i < needed.len() {
+        if let Some(lib) = needed.get(i) {
+            needed_offs.push(dynstr_bytes.len() as u64);
+            dynstr_bytes.extend_from_slice(lib.as_bytes());
+            dynstr_bytes.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let runpath_off = if !runpath_dirs.is_empty() {
+        let off = dynstr_bytes.len() as u64;
+        let mut ri: usize = 0;
+        while ri < runpath_dirs.len() {
+            if let Some(dir) = runpath_dirs.get(ri) {
+                if ri > 0 {
+                    dynstr_bytes.push(b':');
+                }
+                dynstr_bytes.extend_from_slice(dir.as_bytes());
+            }
+            ri = ri.wrapping_add(1);
+        }
+        dynstr_bytes.push(0);
+        Some(off)
+    } else {
+        None
+    };
+
+    let mut import_name_offs: Vec<u32> = Vec::with_capacity(imports.len());
+    i = 0;
+    while i < imports.len() {
+        if let Some(sym) = imports.get(i) {
+            import_name_offs.push(dynstr_bytes.len() as u32);
+            dynstr_bytes.extend_from_slice(sym.as_bytes());
+            dynstr_bytes.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let mut export_name_offs: Vec<u32> = Vec::with_capacity(export_names.len());
+    i = 0;
+    while i < export_names.len() {
+        if let Some(sym) = export_names.get(i) {
+            export_name_offs.push(dynstr_bytes.len() as u32);
+            dynstr_bytes.extend_from_slice(sym.as_bytes());
+            dynstr_bytes.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // `.dynsym`: index 0 (STN_UNDEF) + imports (1..=M) + exports (M+1..=M+E)
+    let sym_count = 1usize
+        .wrapping_add(imports.len())
+        .wrapping_add(export_names.len());
+    let dynsym_len = (sym_count as u64).wrapping_mul(SYM_SIZE);
+
+    // SysV `.hash`: nbucket = max(1, exports * 2 + 1), nchain = sym_count
+    let nbucket = export_names.len().wrapping_mul(2).wrapping_add(1).max(1);
+    let nchain = sym_count;
+    let hash_len = (2usize.wrapping_add(nbucket).wrapping_add(nchain) as u64).wrapping_mul(4);
+
+    // 6 Phdrs (3× PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_GNU_STACK) — NO PT_INTERP!
+    let phnum_so: u64 = 6;
+    let note_off = EHDR_SIZE.wrapping_add(phnum_so.wrapping_mul(PHDR_SIZE));
+    let dynsym_off = align_up(note_off.wrapping_add(BUILD_ID_NOTE_SIZE), 8);
+    let hash_off = align_up(dynsym_off.wrapping_add(dynsym_len), 4);
+    let dynstr_off = hash_off.wrapping_add(hash_len);
+    let dynstr_len = dynstr_bytes.len() as u64;
+    let dynstr_end = dynstr_off.wrapping_add(dynstr_len);
+
+    // `.rela.dyn`: R_AARCH64_RELATIVE (pointers) + R_AARCH64_GLOB_DAT (GOT imports)
+    let pointers_start = align_up(dynstr_end, SECTION_ALIGN);
+    let pointers_end = pointers_start.wrapping_add(pointers_bytes);
+    let got_rela_bytes = (imports.len() as u64).wrapping_mul(RELA_SIZE);
+    let rela_off = pointers_start;
+    let rela_len = pointers_bytes.wrapping_add(got_rela_bytes);
+    let rela_end = rela_off.wrapping_add(rela_len);
+
+    let rodata_start = align_up(rela_end, SECTION_ALIGN);
+    let rodata_end = rodata_start.wrapping_add(rodata_bytes);
+
+    let text_start = align_seg(rodata_end.max(SECTION_ALIGN));
+    let text_end = text_start.wrapping_add(text_bytes.max(4));
+
+    // RW segment: `.dynamic` -> `.got` (`imports_start`) -> `.data` -> `.bss` -> `locals`
+    let rw_start = align_seg(text_end);
+    // Base dynamic entries: DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_FLAGS, DT_FLAGS_1, DT_NULL (8)
+    // + optional DT_SONAME (1) + DT_NEEDED (N) + optional DT_RUNPATH (1) + optional DT_RELA/RELASZ/RELAENT (3)
+    let dyn_entries: u64 = 8u64
+        .wrapping_add(if soname_off.is_some() { 1 } else { 0 })
+        .wrapping_add(needed_offs.len() as u64)
+        .wrapping_add(if runpath_off.is_some() { 1 } else { 0 })
+        .wrapping_add(if rela_len > 0 { 3 } else { 0 });
+    let dynamic_size = dyn_entries.wrapping_mul(DYN_SIZE);
+
+    let imports_start = align_up(rw_start.wrapping_add(dynamic_size), 16);
+    let got_bytes = (imports.len() as u64).wrapping_mul(8);
+    let data_start = align_up(imports_start.wrapping_add(got_bytes), SECTION_ALIGN);
+    let data_file_len = data_bytes.max(16);
+    let bss_start = align_up(data_start.wrapping_add(data_file_len), SECTION_ALIGN);
+    let locals_start = align_up(bss_start.wrapping_add(bss_bytes), SECTION_ALIGN);
+    let end_of_image = locals_start.wrapping_add(locals_bytes.max(16));
+
+    let layout = LayoutOffsets {
+        pointers_start,
+        pointers_end,
+        rodata_start,
+        text_start,
+        imports_start,
+        data_start,
+        bss_start,
+        tables_start: bss_start,
+        locals_start,
+        end_of_image,
+    };
+    let plan = SharedPlan {
+        note_off,
+        dynsym_off,
+        dynsym_len,
+        hash_off,
+        hash_len,
+        nbucket,
+        nchain,
+        dynstr_off,
+        dynstr_len,
+        rela_off,
+        rela_len,
+        rw_start,
+        dynamic_size,
+        import_count: imports.len(),
+        dynstr_bytes,
+        import_name_offs,
+        export_name_offs,
+        soname_off,
+        needed_offs,
+        runpath_off,
+    };
+    (layout, plan)
+}
+
+/// Assemble a complete 64-bit `ET_DYN` shared library (`.so`) for `aarch64-linux` with
+/// exported `STB_GLOBAL | STT_FUNC` symbols, populated SysV `.hash`, `DT_SONAME`, NO `PT_INTERP`,
+/// NO `DF_1_PIE`, and a complete ELF64 Section Header Table so BOTH GNU `ld` (`gcc main.c libfoo.so`)
+/// AND `dlopen()` / `dlsym()` work cleanly.
+#[partial]
+pub fn emit_shared_library(
+    layout: LayoutOffsets,
+    plan: &SharedPlan,
+    exports: &[ExportedSymbol],
+    pointers: &[u8],
+    rodata: &[u8],
+    text: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    const SHNDX_TEXT: u16 = 7;
+
+    let seg0_end = layout
+        .rodata_start
+        .wrapping_add(rodata.len() as u64)
+        .max(SECTION_ALIGN);
+    let text_len = (text.len() as u64).max(4);
+    let data_file_len = (data.len() as u64).max(16);
+    let rw_file_end = layout.data_start.wrapping_add(data_file_len);
+    let rw_filesz = rw_file_end.wrapping_sub(plan.rw_start);
+    let rw_memsz = layout
+        .end_of_image
+        .wrapping_sub(plan.rw_start)
+        .max(rw_filesz);
+
+    let build_id = compute_build_id(0, pointers, rodata, text, data, &plan.dynstr_bytes, &[]);
+
+    // Build `.dynsym` bytes
+    let mut dynsym_bytes: Vec<u8> = Vec::with_capacity(plan.dynsym_len as usize);
+    let mut i: usize = 0;
+    while i < SYM_SIZE as usize {
+        dynsym_bytes.push(0); // index 0 = STN_UNDEF
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < plan.import_count {
+        let name_off = *plan.import_name_offs.get(i).unwrap_or(&0);
+        push_u32(&mut dynsym_bytes, name_off);
+        dynsym_bytes.push(SYM_INFO_GLOBAL_FUNC);
+        dynsym_bytes.push(0);
+        push_u16(&mut dynsym_bytes, 0); // SHN_UNDEF
+        push_u64(&mut dynsym_bytes, 0);
+        push_u64(&mut dynsym_bytes, 0);
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < exports.len() {
+        let name_off = *plan.export_name_offs.get(i).unwrap_or(&0);
+        let (val, sz) = match exports.get(i) {
+            Some(exp) => (exp.offset, exp.size),
+            None => (0, 0),
+        };
+        push_u32(&mut dynsym_bytes, name_off);
+        dynsym_bytes.push(SYM_INFO_GLOBAL_FUNC);
+        dynsym_bytes.push(0); // STV_DEFAULT
+        push_u16(&mut dynsym_bytes, SHNDX_TEXT);
+        push_u64(&mut dynsym_bytes, val);
+        push_u64(&mut dynsym_bytes, sz);
+        i = i.wrapping_add(1);
+    }
+
+    // Build populated SysV `.hash` table over exported symbols
+    let mut buckets: Vec<u32> = vec![0u32; plan.nbucket];
+    let mut chains: Vec<u32> = vec![0u32; plan.nchain];
+    i = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            let sym_idx = 1usize.wrapping_add(plan.import_count).wrapping_add(i);
+            let h = elf_hash(exp.name.as_bytes()) as usize;
+            let b = h.checked_rem(plan.nbucket).unwrap_or(0);
+            let prev = *buckets.get(b).unwrap_or(&0);
+            if let Some(cslot) = chains.get_mut(sym_idx) {
+                *cslot = prev;
+            }
+            if let Some(bslot) = buckets.get_mut(b) {
+                *bslot = sym_idx as u32;
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    let mut hash_bytes: Vec<u8> = Vec::with_capacity(plan.hash_len as usize);
+    push_u32(&mut hash_bytes, plan.nbucket as u32);
+    push_u32(&mut hash_bytes, plan.nchain as u32);
+    i = 0;
+    while i < buckets.len() {
+        push_u32(&mut hash_bytes, *buckets.get(i).unwrap_or(&0));
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < chains.len() {
+        push_u32(&mut hash_bytes, *chains.get(i).unwrap_or(&0));
+        i = i.wrapping_add(1);
+    }
+
+    // Build `.shstrtab` (13 sections)
+    let mut shstrtab: Vec<u8> = Vec::new();
+    shstrtab.push(0);
+    let sn_note = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".note.gnu.build-id\0");
+    let sn_dynsym = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".dynsym\0");
+    let sn_hash = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".hash\0");
+    let sn_dynstr = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".dynstr\0");
+    let sn_rela = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rela.dyn\0");
+    let sn_rodata = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rodata\0");
+    let sn_text = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".text\0");
+    let sn_dynamic = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".dynamic\0");
+    let sn_got = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".got\0");
+    let sn_data = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".data\0");
+    let sn_bss = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".bss\0");
+    let sn_shstrtab = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+
+    let shstrtab_off = rw_file_end;
+    let shdr_off = align_up(shstrtab_off.wrapping_add(shstrtab.len() as u64), 8);
+    let shnum: u16 = 13;
+    let total_file_size = shdr_off.wrapping_add((shnum as u64).wrapping_mul(SHDR_SIZE));
+
+    let mut out = Vec::with_capacity(total_file_size as usize);
+
+    let phnum: u16 = 6;
+    push_ehdr_with_shdr(&mut out, 0, phnum, shdr_off, shnum, 12);
+
+    // ---- 6 Elf64_Phdr entries (NO PT_INTERP!)
+    // 0: PT_LOAD (PF_R) — headers, build-id, .dynsym, .hash, .dynstr, .rela.dyn, .rodata
+    push_phdr(&mut out, PT_LOAD, PF_R, 0, 0, seg0_end, seg0_end, ELF_PAGE_SIZE);
+    // 1: PT_LOAD (PF_R | PF_X) — .text
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_X,
+        layout.text_start,
+        layout.text_start,
+        text_len,
+        text_len,
+        ELF_PAGE_SIZE,
+    );
+    // 2: PT_LOAD (PF_R | PF_W) — .dynamic, .got, .data (filesz) + .bss + locals (memsz)
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_W,
+        plan.rw_start,
+        plan.rw_start,
+        rw_filesz,
+        rw_memsz,
+        ELF_PAGE_SIZE,
+    );
+    // 3: PT_DYNAMIC
+    push_phdr(
+        &mut out,
+        PT_DYNAMIC,
+        PF_R | PF_W,
+        plan.rw_start,
+        plan.rw_start,
+        plan.dynamic_size,
+        plan.dynamic_size,
+        8,
+    );
+    // 4: PT_NOTE — NT_GNU_BUILD_ID
+    push_phdr(
+        &mut out,
+        PT_NOTE,
+        PF_R,
+        plan.note_off,
+        plan.note_off,
+        BUILD_ID_NOTE_SIZE,
+        BUILD_ID_NOTE_SIZE,
+        4,
+    );
+    // 5: PT_GNU_STACK (PF_R | PF_W) — strictly non-executable stack
+    push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+
+    // .note.gnu.build-id
+    pad_to(&mut out, plan.note_off);
+    push_u32(&mut out, 4);
+    push_u32(&mut out, 20);
+    push_u32(&mut out, NT_GNU_BUILD_ID);
+    out.extend_from_slice(b"GNU\0");
+    out.extend_from_slice(&build_id);
+
+    // .dynsym
+    pad_to(&mut out, plan.dynsym_off);
+    out.extend_from_slice(&dynsym_bytes);
+
+    // .hash
+    pad_to(&mut out, plan.hash_off);
+    out.extend_from_slice(&hash_bytes);
+
+    // .dynstr
+    pad_to(&mut out, plan.dynstr_off);
+    out.extend_from_slice(&plan.dynstr_bytes);
+
+    // .rela.dyn
+    pad_to(&mut out, plan.rela_off);
+    out.extend_from_slice(pointers);
+    i = 0;
+    while i < plan.import_count {
+        let got_slot_off = layout.imports_start.wrapping_add((i as u64).wrapping_mul(8));
+        let sym_idx = (i as u64).wrapping_add(1);
+        let r_info = (sym_idx << 32) | R_AARCH64_GLOB_DAT;
+        push_u64(&mut out, got_slot_off);
+        push_u64(&mut out, r_info);
+        push_u64(&mut out, 0);
+        i = i.wrapping_add(1);
+    }
+
+    // .rodata
+    pad_to(&mut out, layout.rodata_start);
+    out.extend_from_slice(rodata);
+
+    // .text
+    pad_to(&mut out, layout.text_start);
+    out.extend_from_slice(text);
+
+    // .dynamic (at plan.rw_start — NO DF_1_PIE!)
+    pad_to(&mut out, plan.rw_start);
+    if let Some(sn_off) = plan.soname_off {
+        push_u64(&mut out, DT_SONAME);
+        push_u64(&mut out, sn_off);
+    }
+    i = 0;
+    while i < plan.needed_offs.len() {
+        if let Some(&off) = plan.needed_offs.get(i) {
+            push_u64(&mut out, DT_NEEDED);
+            push_u64(&mut out, off);
+        }
+        i = i.wrapping_add(1);
+    }
+    if let Some(rp_off) = plan.runpath_off {
+        push_u64(&mut out, DT_RUNPATH);
+        push_u64(&mut out, rp_off);
+    }
+    push_u64(&mut out, DT_HASH);
+    push_u64(&mut out, plan.hash_off);
+    push_u64(&mut out, DT_STRTAB);
+    push_u64(&mut out, plan.dynstr_off);
+    push_u64(&mut out, DT_SYMTAB);
+    push_u64(&mut out, plan.dynsym_off);
+    push_u64(&mut out, DT_STRSZ);
+    push_u64(&mut out, plan.dynstr_len);
+    push_u64(&mut out, DT_SYMENT);
+    push_u64(&mut out, SYM_SIZE);
+    if plan.rela_len > 0 {
+        push_u64(&mut out, DT_RELA);
+        push_u64(&mut out, plan.rela_off);
+        push_u64(&mut out, DT_RELASZ);
+        push_u64(&mut out, plan.rela_len);
+        push_u64(&mut out, DT_RELAENT);
+        push_u64(&mut out, RELA_SIZE);
+    }
+    push_u64(&mut out, DT_FLAGS);
+    push_u64(&mut out, DF_BIND_NOW);
+    push_u64(&mut out, DT_FLAGS_1);
+    push_u64(&mut out, DF_1_NOW);
+    push_u64(&mut out, DT_NULL);
+    push_u64(&mut out, 0);
+
+    // .got + .data
+    pad_to(&mut out, layout.data_start);
+    out.extend_from_slice(data);
+    pad_to(&mut out, rw_file_end);
+
+    // .shstrtab
+    out.extend_from_slice(&shstrtab);
+    pad_to(&mut out, shdr_off);
+
+    // ---- 13 Elf64_Shdr entries
+    let got_size = (plan.import_count as u64).wrapping_mul(8);
+    let bss_size = layout.end_of_image.wrapping_sub(layout.bss_start);
+    // 0: SHT_NULL
+    push_shdr(&mut out, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1: .note.gnu.build-id
+    push_shdr(&mut out, sn_note, SHT_NOTE, SHF_ALLOC, plan.note_off, plan.note_off, BUILD_ID_NOTE_SIZE, 0, 0, 4, 0);
+    // 2: .dynsym (sh_link=4 .dynstr, sh_info=1 first global)
+    push_shdr(&mut out, sn_dynsym, SHT_DYNSYM, SHF_ALLOC, plan.dynsym_off, plan.dynsym_off, plan.dynsym_len, 4, 1, 8, SYM_SIZE);
+    // 3: .hash (sh_link=2 .dynsym)
+    push_shdr(&mut out, sn_hash, SHT_HASH, SHF_ALLOC, plan.hash_off, plan.hash_off, plan.hash_len, 2, 0, 4, 4);
+    // 4: .dynstr
+    push_shdr(&mut out, sn_dynstr, SHT_STRTAB, SHF_ALLOC, plan.dynstr_off, plan.dynstr_off, plan.dynstr_len, 0, 0, 1, 0);
+    // 5: .rela.dyn (sh_link=2 .dynsym)
+    push_shdr(&mut out, sn_rela, SHT_RELA, SHF_ALLOC, plan.rela_off, plan.rela_off, plan.rela_len, 2, 0, 8, RELA_SIZE);
+    // 6: .rodata
+    push_shdr(&mut out, sn_rodata, SHT_PROGBITS, SHF_ALLOC, layout.rodata_start, layout.rodata_start, rodata.len() as u64, 0, 0, 16, 0);
+    // 7: .text
+    push_shdr(&mut out, sn_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, layout.text_start, layout.text_start, text_len, 0, 0, 16, 0);
+    // 8: .dynamic (sh_link=4 .dynstr)
+    push_shdr(&mut out, sn_dynamic, SHT_DYNAMIC, SHF_WRITE | SHF_ALLOC, plan.rw_start, plan.rw_start, plan.dynamic_size, 4, 0, 8, DYN_SIZE);
+    // 9: .got
+    push_shdr(&mut out, sn_got, SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, layout.imports_start, layout.imports_start, got_size, 0, 0, 8, 8);
+    // 10: .data
+    push_shdr(&mut out, sn_data, SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, layout.data_start, layout.data_start, data_file_len, 0, 0, 16, 0);
+    // 11: .bss
+    push_shdr(&mut out, sn_bss, SHT_NOBITS, SHF_WRITE | SHF_ALLOC, layout.bss_start, rw_file_end, bss_size, 0, 0, 16, 0);
+    // 12: .shstrtab
+    push_shdr(&mut out, sn_shstrtab, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len() as u64, 0, 0, 1, 0);
 
     out
 }

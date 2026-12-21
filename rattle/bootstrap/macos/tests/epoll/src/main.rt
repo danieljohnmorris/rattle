@@ -1,0 +1,257 @@
+#![targets("x86_64-linux")]
+
+//! Cross-platform regression test for epoll (kqueue on arm64-macos), fcntl_getfl/fcntl_setfl,
+//! and ioctl_fionbio. Runs identically on arm64-macos and aarch64-linux.
+//! Exits with 42 on success, or the 1-based number of the first check that failed.
+
+use std::os::linux;
+use std::process::ExitCode;
+
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_DEL: u32 = 2;
+const EPOLL_CTL_MOD: u32 = 3;
+const EPOLL_CLOEXEC: u32 = 0x8_0000;
+
+const EPOLLIN: u32 = 0x0001;
+const EPOLLOUT: u32 = 0x0004;
+const EPOLLERR: u32 = 0x0008;
+const EPOLLHUP: u32 = 0x0010;
+const EPOLLRDHUP: u32 = 0x2000;
+const EPOLLONESHOT: u32 = 0x4000_0000;
+const EPOLLET: u32 = 0x8000_0000;
+
+const F_GETFL: u32 = 3;
+const F_SETFL: u32 = 4;
+const O_APPEND: u32 = 0x400;
+const O_NONBLOCK: u32 = 0x800;
+const FIONBIO: u32 = 0x5421;
+
+const ENOENT: isize = -2;
+const EAGAIN: isize = -11;
+const EINVAL: isize = -22;
+
+fn make_event(events: u32, data: u64) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[0] = (events & 0xff) as u8;
+    out[1] = ((events >> 8) & 0xff) as u8;
+    out[2] = ((events >> 16) & 0xff) as u8;
+    out[3] = ((events >> 24) & 0xff) as u8;
+    let mut i: usize = 0;
+    while i < 8 {
+        out[4 + i] = ((data >> (i * 8)) & 0xff) as u8;
+        i += 1;
+    }
+    out
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8)
+        | ((buf[off + 2] as u32) << 16)
+        | ((buf[off + 3] as u32) << 24)
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        v |= (buf[off + i] as u64) << (i * 8);
+        i += 1;
+    }
+    v
+}
+
+#[unconfined]
+fn check_epoll_and_fcntl() -> u8 {
+    let ep_raw = linux::epoll_create1(EPOLL_CLOEXEC);
+    if ep_raw < 0 { return 1; }
+    let ep = ep_raw as u32;
+
+    // Create a pipe for unregistered-fd and fcntl/ioctl checks.
+    let mut pbytes = [0u8; 8];
+    if linux::pipe2(&mut pbytes, 0) != 0 { return 2; }
+    let pr = read_u32_le(&pbytes, 0);
+    let pw = read_u32_le(&pbytes, 4);
+
+    // 1. epoll_ctl_del and epoll_ctl_mod on an unregistered fd return -ENOENT.
+    if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, pr) != ENOENT { return 3; }
+    let ev_probe = make_event(EPOLLIN, 0x9999);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, pr, Some(&ev_probe)) != ENOENT { return 4; }
+
+    // Create a loopback TCP client/server pair.
+    let mut addr = [0u8; 16];
+    addr[0] = 2; // AF_INET
+    addr[4] = 127;
+    addr[7] = 1;
+    let ls_raw = linux::socket(2, 1, 0);
+    if ls_raw < 0 { return 5; }
+    let ls = ls_raw as u32;
+    if linux::bind(ls, Some(&addr), 16) != 0 { return 6; }
+    if linux::listen(ls, 4) != 0 { return 7; }
+    let mut seen = [0u8; 128];
+    let mut sz = [128u8, 0, 0, 0];
+    if linux::getsockname(ls, &mut seen, &mut sz) != 0 { return 8; }
+    addr[2] = seen[2];
+    addr[3] = seen[3];
+
+    let cli_raw = linux::socket(2, 1, 0);
+    if cli_raw < 0 { return 9; }
+    let cli = cli_raw as u32;
+    if linux::connect(cli, Some(&addr), 16) != 0 { return 10; }
+    sz = [128, 0, 0, 0];
+    let srv_raw = linux::accept(ls, &mut seen, &mut sz);
+    if srv_raw < 0 { return 11; }
+    let srv = srv_raw as u32;
+
+    if linux::write(cli, b"hello") != 5 { return 12; }
+
+    // Wait for "hello" to arrive in srv's receive buffer so all later checks are race-free.
+    let mut evs = [0u8; 48];
+    let ev_wait_in = make_event(EPOLLIN, 0x0101);
+    if linux::epoll_ctl_add(ep, EPOLL_CTL_ADD, srv, Some(&ev_wait_in)) != 0 { return 13; }
+    let n0 = linux::epoll_wait(ep, &mut evs, 4, 500);
+    if n0 != 1 || (read_u32_le(&evs, 0) & EPOLLIN) == 0 || read_u64_le(&evs, 4) != 0x0101 {
+        return 14;
+    }
+
+    // 2. epoll_ctl_mod replaces old registration: IN|OUT (0x1111) -> IN only (0x2222).
+    let ev_io = make_event(EPOLLIN | EPOLLOUT, 0x1111);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_io)) != 0 { return 15; }
+    let n1 = linux::epoll_wait(ep, &mut evs, 4, 200);
+    if n1 != 1 { return 16; }
+    let f1 = read_u32_le(&evs, 0);
+    let d1 = read_u64_le(&evs, 4);
+    if (f1 & (EPOLLIN | EPOLLOUT)) != (EPOLLIN | EPOLLOUT) || d1 != 0x1111 { return 17; }
+
+    let ev_in = make_event(EPOLLIN, 0x2222);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_in)) != 0 { return 18; }
+    let n2 = linux::epoll_wait(ep, &mut evs, 4, 200);
+    if n2 != 1 { return 19; }
+    let f2 = read_u32_le(&evs, 0);
+    let d2 = read_u64_le(&evs, 4);
+    if (f2 & EPOLLIN) == 0 || (f2 & EPOLLOUT) != 0 || d2 != 0x2222 { return 20; }
+
+    // 3. epoll_ctl_mod switches level-triggered -> edge-triggered (EPOLLET) -> level-triggered.
+    let ev_et = make_event(EPOLLIN | EPOLLET, 0x3333);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_et)) != 0 { return 21; }
+    let n3 = linux::epoll_wait(ep, &mut evs, 4, 200);
+    if n3 != 1 || read_u64_le(&evs, 4) != 0x3333 { return 22; }
+    let n4 = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n4 != 0 { return 23; }
+
+    let ev_lt = make_event(EPOLLIN, 0x4444);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_lt)) != 0 { return 24; }
+    let n5 = linux::epoll_wait(ep, &mut evs, 4, 200);
+    if n5 != 1 || read_u64_le(&evs, 4) != 0x4444 { return 25; }
+    let n6 = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n6 != 1 || read_u64_le(&evs, 4) != 0x4444 { return 26; }
+
+    // 4. EPOLLONESHOT fires once (both with maxevents=1 and IN|OUT), stays disarmed, re-arms via MOD, and DEL succeeds.
+    let ev_os1 = make_event(EPOLLIN | EPOLLOUT | EPOLLONESHOT, 0x5555);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_os1)) != 0 { return 27; }
+    let mut one_ev = [0u8; 12];
+    let n7 = linux::epoll_wait(ep, &mut one_ev, 1, 200);
+    if n7 != 1 || read_u64_le(&one_ev, 4) != 0x5555 { return 28; }
+    let n8 = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n8 != 0 { return 29; }
+    if linux::write(cli, b"!") != 1 { return 30; }
+    let n9 = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n9 != 0 { return 31; }
+
+    let ev_os2 = make_event(EPOLLIN | EPOLLONESHOT, 0x6666);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_os2)) != 0 { return 32; }
+    let n10 = linux::epoll_wait(ep, &mut evs, 4, 200);
+    if n10 != 1 || (read_u32_le(&evs, 0) & EPOLLIN) == 0 || read_u64_le(&evs, 4) != 0x6666 {
+        return 33;
+    }
+    let n11 = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n11 != 0 { return 34; }
+
+    // DEL succeeds on a fired ONESHOT registration, and a second DEL gives -ENOENT.
+    if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, srv) != 0 { return 35; }
+    if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, srv) != ENOENT { return 36; }
+
+    // Drain "hello!" before testing peer half-close.
+    let mut drain = [0u8; 16];
+    let mut got: isize = 0;
+    while got < 6 {
+        let r = linux::read(srv, &mut drain);
+        if r <= 0 { return 37; }
+        got += r;
+    }
+
+    // 5. Peer write-side shutdown (SHUT_WR): no EPOLLHUP, and server can still send its reply.
+    let ev_rdhup = make_event(EPOLLIN | EPOLLRDHUP, 0x7777);
+    if linux::epoll_ctl_add(ep, EPOLL_CTL_ADD, srv, Some(&ev_rdhup)) != 0 { return 38; }
+    if linux::shutdown(cli, 1) != 0 { return 39; }
+    let n12 = linux::epoll_wait(ep, &mut evs, 4, 500);
+    if n12 != 1 { return 40; }
+    let f12 = read_u32_le(&evs, 0);
+    if (f12 & EPOLLIN) == 0 || (f12 & EPOLLRDHUP) == 0 { return 41; }
+    if (f12 & EPOLLHUP) != 0 || (f12 & EPOLLERR) != 0 { return 43; }
+    if read_u64_le(&evs, 4) != 0x7777 { return 44; }
+
+    // Server reads clean EOF, then sends reply that peer reads.
+    if linux::read(srv, &mut drain) != 0 { return 45; }
+    if linux::write(srv, b"reply") != 5 { return 46; }
+    let mut reply = [0u8; 8];
+    let rrep = linux::read(cli, &mut reply);
+    if rrep != 5 || reply[0] != b'r' || reply[4] != b'y' { return 47; }
+    if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, srv) != 0 { return 48; }
+
+    // 6. fcntl_setfl + fcntl_getfl return Linux bits (no Darwin O_NONBLOCK=0x4 / O_APPEND=0x8 leaks)
+    //    and make reads non-blocking; ioctl_fionbio also enables O_NONBLOCK.
+    let fl0 = linux::fcntl_getfl(pr, F_GETFL);
+    if fl0 < 0 || ((fl0 as u32) & O_NONBLOCK) != 0 { return 49; }
+
+    if linux::fcntl_setfl(pr, F_SETFL, O_NONBLOCK | O_APPEND) != 0 { return 50; }
+    let fl1 = linux::fcntl_getfl(pr, F_GETFL);
+    if fl1 < 0 { return 51; }
+    let fl1u = fl1 as u32;
+    if (fl1u & O_NONBLOCK) == 0 || (fl1u & O_APPEND) == 0 { return 52; }
+    if (fl1u & 0x4) != 0 || (fl1u & 0x8) != 0 { return 53; }
+
+    let mut nb_buf = [0u8; 1];
+    if linux::read(pr, &mut nb_buf) != EAGAIN { return 54; }
+
+    // Switch to O_APPEND only: Linux O_APPEND stays set, O_NONBLOCK clears, no Darwin 0x8 bit.
+    if linux::fcntl_setfl(pr, F_SETFL, O_APPEND) != 0 { return 55; }
+    let fl2 = linux::fcntl_getfl(pr, F_GETFL);
+    if fl2 < 0 { return 56; }
+    let fl2u = fl2 as u32;
+    if (fl2u & O_APPEND) == 0 || (fl2u & O_NONBLOCK) != 0 { return 57; }
+    if (fl2u & 0x4) != 0 || (fl2u & 0x8) != 0 { return 58; }
+
+    // Reject non-F_SETFL commands cleanly.
+    if linux::fcntl_setfl(pr, 99, 0) != EINVAL { return 59; }
+    // O_ASYNC would make the kernel send the process signals, so std refuses it and changes nothing.
+    if linux::fcntl_setfl(pr, F_SETFL, O_APPEND | 0x2000) != EINVAL { return 70; }
+    let fl_async = linux::fcntl_getfl(pr, F_GETFL);
+    if fl_async < 0 || ((fl_async as u32) & 0x2000) != 0 { return 71; }
+
+    // ioctl_fionbio re-enables O_NONBLOCK cleanly.
+    let on = [1u8, 0, 0, 0];
+    if linux::ioctl_fionbio(pr, FIONBIO, Some(&on)) != 0 { return 60; }
+    let fl3 = linux::fcntl_getfl(pr, F_GETFL);
+    if fl3 < 0 || ((fl3 as u32) & O_NONBLOCK) == 0 { return 61; }
+    if linux::read(pr, &mut nb_buf) != EAGAIN { return 62; }
+
+    unsafe {
+        linux::close(srv);
+        linux::close(cli);
+        linux::close(ls);
+        linux::close(pr);
+        linux::close(pw);
+        linux::close(ep);
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let rc = check_epoll_and_fcntl();
+    if rc != 0 {
+        return ExitCode::from(rc);
+    }
+    ExitCode::from(42)
+}

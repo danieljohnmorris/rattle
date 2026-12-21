@@ -47,6 +47,20 @@ pub fn code<level l>(mut layers: &[Layer]) -> Term
     all
 }
 
+/// Verifies via reflexivity that every returned layer's quoted MIR equals its proved code.
+#[never_panics]
+pub fn check_same(program: &mut Module, layers: &[Layer]) {
+    for it in layers {
+        let name = format!("{}-is_same", it.name.as_str());
+        let quoted = Term::global(&it.quoted, "code");
+        by_refl(
+            program,
+            &name,
+            equation(Term::global(&it.proved, "code"), quoted),
+        );
+    }
+}
+
 /// Takes a proof about the code that was proved to one about the quoted code.
 #[never_panics]
 pub fn carry(program: &mut Module, layers: &[Layer], about: Term, proof: Term) -> Term {

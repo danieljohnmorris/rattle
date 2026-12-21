@@ -323,4 +323,5 @@ pub const UNPROVED_CALLS: &[(&str, u16, u8)] = &[
     ("io_uring_register", 427, 11),
     ("mmap_fd", 9, 28),
     ("munmap_raw", 11, 0),
+    ("fcntl_setfl", 72, 7),
 ];

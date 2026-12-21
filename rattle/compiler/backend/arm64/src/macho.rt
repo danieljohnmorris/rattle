@@ -5,6 +5,7 @@
 //! optional second `LC_LOAD_DYLIB` (e.g. `libantt_facade.dylib`), and embedded ad-hoc `LC_CODE_SIGNATURE`.
 
 use crate::darwin::DylibImport;
+use crate::linux_elf::ExportedSymbol;
 use crate::sha256;
 
 pub const PAGE_SIZE: u64 = 16384;
@@ -89,6 +90,11 @@ fn build_imports_page(import_count: usize) -> Vec<u8> {
 /// Build the `LC_DYLD_CHAINED_FIXUPS` blob binding all imports across `libSystem` (ord 1) and optional foreign dylib (ord 2).
 #[partial]
 fn build_fixups(imports: &[DylibImport], data_seg_off: u64) -> Vec<u8> {
+    build_fixups_for(imports, data_seg_off, true)
+}
+
+#[partial]
+fn build_fixups_for(imports: &[DylibImport], data_seg_off: u64, has_pagezero: bool) -> Vec<u8> {
     // Build symbol string table (starts with NUL byte so symbol 0 starts at offset 1)
     let mut symtab = Vec::new();
     let mut offsets: Vec<u32> = Vec::with_capacity(imports.len());
@@ -103,17 +109,23 @@ fn build_fixups(imports: &[DylibImport], data_seg_off: u64) -> Vec<u8> {
         i = i.wrapping_add(1);
     }
 
-    // starts_in_image (40 bytes):
-    //   seg_count = 4 (__PAGEZERO, __TEXT, __DATA, __LINKEDIT)
-    //   seg_info_offset[4] = [0, 0, 20, 0]
-    //   starts_in_segment (24 bytes at offset 20): size=24, page_size=16384, ptr_format=2, seg_offset=data_seg_off, max_valid=0, page_count=1, page_start[0]=0
+    // starts_in_image:
+    //   MH_EXECUTE (has_pagezero = true):  seg_count = 4 (__PAGEZERO, __TEXT, __DATA, __LINKEDIT), seg_info_offset = [0, 0, 20, 0]
+    //   MH_DYLIB   (has_pagezero = false): seg_count = 3 (__TEXT, __DATA, __LINKEDIT),             seg_info_offset = [0, 16, 0]
     let mut starts = Vec::new();
-    push_u32(&mut starts, 4);
-    push_u32(&mut starts, 0);
-    push_u32(&mut starts, 0);
-    push_u32(&mut starts, 20);
-    push_u32(&mut starts, 0);
-    // starts_in_segment:
+    if has_pagezero {
+        push_u32(&mut starts, 4);
+        push_u32(&mut starts, 0);
+        push_u32(&mut starts, 0);
+        push_u32(&mut starts, 20);
+        push_u32(&mut starts, 0);
+    } else {
+        push_u32(&mut starts, 3);
+        push_u32(&mut starts, 0);
+        push_u32(&mut starts, 16);
+        push_u32(&mut starts, 0);
+    }
+    // starts_in_segment (24 bytes):
     push_u32(&mut starts, 24);
     push_u16(&mut starts, PAGE_SIZE as u16);
     push_u16(&mut starts, 6); // DYLD_CHAINED_PTR_64_OFFSET
@@ -538,6 +550,469 @@ pub fn emit_executable(
 
     // Embedded ad-hoc Apple Silicon LC_CODE_SIGNATURE (zero external codesign needed!)
     let sig = sha256::build_code_signature(&out, code_sig_off, layout.imports_start);
+    out.extend_from_slice(&sig);
+    Ok(out)
+}
+
+// ---- Apple Silicon `MH_DYLIB` Shared Library Emitter (`.dylib`)
+
+#[partial]
+fn push_uleb128(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v = v >> 7;
+        if v != 0 {
+            byte = byte | 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+#[partial]
+fn uleb128_len(mut v: u64) -> u64 {
+    let mut n: u64 = 1;
+    v = v >> 7;
+    while v != 0 {
+        n = n.wrapping_add(1);
+        v = v >> 7;
+    }
+    n
+}
+
+#[derive(Drop)]
+struct TrieNode {
+    offset: Option<u64>,
+    edges: Vec<(Vec<u8>, usize)>,
+    serialized_off: u64,
+}
+
+#[partial]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let lim = a.len().min(b.len());
+    let mut i: usize = 0;
+    while i < lim {
+        if *a.get(i).unwrap_or(&0) != *b.get(i).unwrap_or(&0) {
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    i
+}
+
+#[partial]
+fn trie_insert(nodes: &mut Vec<TrieNode>, name: &[u8], addr: u64) {
+    let mut cur: usize = 0;
+    let mut pos: usize = 0;
+    loop {
+        let rem = name.get(pos..).unwrap_or(&[]);
+        if rem.is_empty() {
+            if let Some(node) = nodes.get_mut(cur) {
+                node.offset = Some(addr);
+            }
+            return;
+        }
+
+        // Find an edge sharing a non-empty prefix with `rem`
+        let mut found: Option<(usize, usize, usize)> = None; // (edge_idx, prefix_len, label_len)
+        if let Some(node) = nodes.get(cur) {
+            let mut ei: usize = 0;
+            while ei < node.edges.len() {
+                if let Some((label, _)) = node.edges.get(ei) {
+                    let k = common_prefix_len(label, rem);
+                    if k > 0 {
+                        found = Some((ei, k, label.len()));
+                        break;
+                    }
+                }
+                ei = ei.wrapping_add(1);
+            }
+        }
+
+        match found {
+            None => {
+                let leaf_idx = nodes.len();
+                nodes.push(TrieNode {
+                    offset: Some(addr),
+                    edges: Vec::new(),
+                    serialized_off: 0,
+                });
+                if let Some(node) = nodes.get_mut(cur) {
+                    node.edges.push((rem.to_vec(), leaf_idx));
+                }
+                return;
+            }
+            Some((ei, k, label_len)) if k == label_len => {
+                let next_cur = match nodes.get(cur).and_then(|n| n.edges.get(ei)) {
+                    Some((_, child)) => *child,
+                    None => return,
+                };
+                cur = next_cur;
+                pos = pos.wrapping_add(k);
+            }
+            Some((ei, k, _)) => {
+                // Split edge at `k`
+                let (old_tail, old_child, prefix) = match nodes.get(cur).and_then(|n| n.edges.get(ei)) {
+                    Some((label, child)) => (
+                        label.get(k..).unwrap_or(&[]).to_vec(),
+                        *child,
+                        label.get(..k).unwrap_or(&[]).to_vec(),
+                    ),
+                    None => return,
+                };
+                let mid_idx = nodes.len();
+                let mut mid_edges: Vec<(Vec<u8>, usize)> = Vec::new();
+                mid_edges.push((old_tail, old_child));
+                let rem_tail = rem.get(k..).unwrap_or(&[]);
+                let mid_offset = if rem_tail.is_empty() {
+                    Some(addr)
+                } else {
+                    None
+                };
+                nodes.push(TrieNode {
+                    offset: mid_offset,
+                    edges: mid_edges,
+                    serialized_off: 0,
+                });
+                if !rem_tail.is_empty() {
+                    let leaf_idx = nodes.len();
+                    nodes.push(TrieNode {
+                        offset: Some(addr),
+                        edges: Vec::new(),
+                        serialized_off: 0,
+                    });
+                    if let Some(mid) = nodes.get_mut(mid_idx) {
+                        mid.edges.push((rem_tail.to_vec(), leaf_idx));
+                    }
+                }
+                if let Some(node) = nodes.get_mut(cur) {
+                    if let Some(edge) = node.edges.get_mut(ei) {
+                        edge.0 = prefix;
+                        edge.1 = mid_idx;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Build an Apple Silicon `LC_DYLD_EXPORTS_TRIE` radix prefix trie for all exported symbols
+/// (with Darwin's leading `_` prepended to every C symbol name).
+#[partial]
+fn build_exports_trie(exports: &[ExportedSymbol]) -> Vec<u8> {
+    let mut nodes: Vec<TrieNode> = Vec::new();
+    nodes.push(TrieNode {
+        offset: None,
+        edges: Vec::new(),
+        serialized_off: 0,
+    });
+
+    let mut i: usize = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            let darwin_name = format!("_{}", exp.name.as_str());
+            trie_insert(&mut nodes, darwin_name.as_bytes(), exp.offset);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // Converge node byte offsets via iterative fixpoint (monotone, converges in <= 4 passes)
+    let mut pass: usize = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    while pass < 16 {
+        buf.clear();
+        let mut changed = false;
+        let mut ni: usize = 0;
+        while ni < nodes.len() {
+            let cur_off = buf.len() as u64;
+            if let Some(node) = nodes.get(ni) {
+                if node.serialized_off != cur_off {
+                    changed = true;
+                }
+            }
+            if let Some(node) = nodes.get_mut(ni) {
+                node.serialized_off = cur_off;
+            }
+            // Serialize node using current child offsets
+            let (opt_addr, edge_count) = match nodes.get(ni) {
+                Some(n) => (n.offset, n.edges.len()),
+                None => (None, 0),
+            };
+            if let Some(addr) = opt_addr {
+                let term_len = 1u64.wrapping_add(uleb128_len(addr));
+                push_uleb128(&mut buf, term_len);
+                buf.push(0); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+                push_uleb128(&mut buf, addr);
+            } else {
+                buf.push(0);
+            }
+            buf.push((edge_count & 0xFF) as u8);
+            let mut ei: usize = 0;
+            while ei < edge_count {
+                let child_idx = match nodes.get(ni).and_then(|n| n.edges.get(ei)) {
+                    Some((label, ch)) => {
+                        buf.extend_from_slice(label);
+                        buf.push(0);
+                        *ch
+                    }
+                    None => 0,
+                };
+                let child_off = nodes.get(child_idx).map(|c| c.serialized_off).unwrap_or(0);
+                push_uleb128(&mut buf, child_off);
+                ei = ei.wrapping_add(1);
+            }
+            ni = ni.wrapping_add(1);
+        }
+        if !changed {
+            break;
+        }
+        pass = pass.wrapping_add(1);
+    }
+
+    let pad = (8usize.wrapping_sub(buf.len() & 7)) & 7;
+    push_zeros(&mut buf, pad);
+    buf
+}
+
+#[partial]
+fn lc_id_dylib(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let raw_len = 24usize.wrapping_add(bytes.len()).wrapping_add(1);
+    let total = raw_len.wrapping_add(7) & !7usize;
+    let mut out = Vec::with_capacity(total);
+    push_u32(&mut out, 0x0D); // LC_ID_DYLIB
+    push_u32(&mut out, total as u32);
+    push_u32(&mut out, 24);
+    push_u32(&mut out, 2);
+    push_u32(&mut out, 0x0001_0000);
+    push_u32(&mut out, 0x0001_0000);
+    out.extend_from_slice(bytes);
+    while out.len() < total {
+        out.push(0);
+    }
+    out
+}
+
+fn lc_symtab_full(symoff: u32, nsyms: u32, stroff: u32, strsize: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x02); // LC_SYMTAB
+    push_u32(&mut out, 24);
+    push_u32(&mut out, symoff);
+    push_u32(&mut out, nsyms);
+    push_u32(&mut out, stroff);
+    push_u32(&mut out, strsize);
+    out
+}
+
+fn lc_dysymtab_exports(nextdefsym: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x0B); // LC_DYSYMTAB
+    push_u32(&mut out, 80);
+    push_u32(&mut out, 0);          // ilocalsym
+    push_u32(&mut out, 0);          // nlocalsym
+    push_u32(&mut out, 0);          // iextdefsym
+    push_u32(&mut out, nextdefsym); // nextdefsym
+    push_u32(&mut out, nextdefsym); // iundefsym
+    push_u32(&mut out, 0);          // nundefsym
+    push_zeros(&mut out, 48);       // remaining 12 u32 fields
+    out
+}
+
+/// Assemble and ad-hoc sign a complete 64-bit Apple Silicon `MH_DYLIB` shared library (`.dylib`)
+/// exporting all C-ABI symbols in both `LC_DYLD_EXPORTS_TRIE` and `LC_SYMTAB` so both
+/// `clang main.c libfoo.dylib` and `dlopen()` / `dlsym()` work natively.
+#[partial]
+pub fn emit_dylib(
+    layout: LayoutOffsets,
+    exports: &[ExportedSymbol],
+    pointers: &[u8],
+    rodata: &[u8],
+    text: &[u8],
+    data: &[u8],
+    imports: &[DylibImport],
+    foreign_dylibs: &[&str],
+    install_name: &str,
+) -> Result<Vec<u8>, String> {
+    let imports_page = build_imports_page(imports.len());
+    let fixups = build_fixups_for(imports, layout.imports_start, false);
+    let exports_trie = build_exports_trie(exports);
+
+    // Build `nlist_64` symbol table (16 B each) + string table for `LC_SYMTAB`
+    let mut strtab: Vec<u8> = Vec::new();
+    strtab.push(0); // mandatory NUL at index 0
+    let mut symtab: Vec<u8> = Vec::with_capacity(exports.len().wrapping_mul(16));
+    let mut i: usize = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            let strx = strtab.len() as u32;
+            strtab.push(b'_');
+            strtab.extend_from_slice(exp.name.as_bytes());
+            strtab.push(0);
+            push_u32(&mut symtab, strx); // n_strx
+            symtab.push(0x0F);           // N_EXT (0x01) | N_SECT (0x0E)
+            symtab.push(1);              // n_sect = 1 (__TEXT,__text)
+            push_u16(&mut symtab, 0);    // n_desc
+            push_u64(&mut symtab, exp.offset); // n_value (vmaddr relative to dylib base 0)
+        }
+        i = i.wrapping_add(1);
+    }
+    let str_pad = (8usize.wrapping_sub(strtab.len() & 7)) & 7;
+    push_zeros(&mut strtab, str_pad);
+
+    let linkedit_fileoff = layout.bss_start;
+    let fixups_off = linkedit_fileoff as u32;
+    let exports_off = fixups_off.wrapping_add(fixups.len() as u32);
+    let sym_off = exports_off.wrapping_add(exports_trie.len() as u32);
+    let str_off = sym_off.wrapping_add(symtab.len() as u32);
+    let linkedit_raw_end = (str_off as u64).wrapping_add(strtab.len() as u64);
+    let code_sig_off = align16(linkedit_raw_end);
+    let code_sig_size = sha256::signature_size(code_sig_off);
+    let total_file_size = code_sig_off.wrapping_add(code_sig_size);
+    let linkedit_filesize = total_file_size.wrapping_sub(linkedit_fileoff);
+    let linkedit_vmsize = align_page(linkedit_filesize);
+
+    // MH_DYLIB has NO __PAGEZERO: __TEXT starts at vmaddr = 0!
+    let text_sect = section64(
+        "__text",
+        "__TEXT",
+        layout.text_start,
+        layout.imports_start.wrapping_sub(layout.text_start),
+        layout.text_start as u32,
+        2,
+        0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    );
+    let got_sect = section64(
+        "__got",
+        "__DATA",
+        layout.imports_start,
+        (imports.len() as u64).wrapping_mul(8),
+        layout.imports_start as u32,
+        3,
+        0x0000_0006, // S_NON_LAZY_SYMBOL_POINTERS
+    );
+
+    let mut lcs: Vec<Vec<u8>> = Vec::new();
+    lcs.push(lc_segment64(
+        "__TEXT",
+        0,
+        layout.imports_start,
+        0,
+        layout.imports_start,
+        5,
+        5,
+        1,
+        &text_sect,
+    ));
+    lcs.push(lc_segment64(
+        "__DATA",
+        layout.imports_start,
+        layout.end_of_image.wrapping_sub(layout.imports_start),
+        layout.imports_start,
+        layout.bss_start.wrapping_sub(layout.imports_start),
+        3,
+        3,
+        1,
+        &got_sect,
+    ));
+    lcs.push(lc_segment64(
+        "__LINKEDIT",
+        layout.end_of_image,
+        linkedit_vmsize,
+        linkedit_fileoff,
+        linkedit_filesize,
+        1,
+        1,
+        0,
+        &[],
+    ));
+    lcs.push(lc_id_dylib(install_name));
+    lcs.push(lc_linkedit_data(0x8000_0034, fixups_off, fixups.len() as u32)); // LC_DYLD_CHAINED_FIXUPS
+    lcs.push(lc_linkedit_data(0x8000_0033, exports_off, exports_trie.len() as u32)); // LC_DYLD_EXPORTS_TRIE
+    lcs.push(lc_symtab_full(sym_off, exports.len() as u32, str_off, strtab.len() as u32));
+    lcs.push(lc_dysymtab_exports(exports.len() as u32));
+    let uuid = compute_uuid(0, pointers, rodata, text, data, &fixups);
+    lcs.push(lc_uuid(&uuid));
+    lcs.push(lc_build_version());
+    lcs.push(lc_load_dylib("/usr/lib/libSystem.B.dylib"));
+    let mut di: usize = 0;
+    while di < foreign_dylibs.len() {
+        if let Some(&dylib_path) = foreign_dylibs.get(di) {
+            lcs.push(lc_load_dylib(dylib_path));
+        }
+        di = di.wrapping_add(1);
+    }
+    lcs.push(lc_linkedit_data(0x1D, code_sig_off as u32, code_sig_size as u32)); // LC_CODE_SIGNATURE
+
+    let mut lc_all = Vec::new();
+    i = 0;
+    while i < lcs.len() {
+        if let Some(lc) = lcs.get(i) {
+            lc_all.extend_from_slice(lc);
+        }
+        i = i.wrapping_add(1);
+    }
+    if 32usize.wrapping_add(lc_all.len()) > PAGE_SIZE as usize {
+        return Err(String::from(
+            "arm64: Mach-O load commands exceed 16 KiB header page",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total_file_size as usize);
+    // Page 0: mach_header_64 (32 bytes) + load commands + padding to PAGE_SIZE
+    push_u32(&mut out, 0xFEED_FACF); // MH_MAGIC_64
+    push_u32(&mut out, 0x0100_000C); // CPU_TYPE_ARM64
+    push_u32(&mut out, 0);           // CPU_SUBTYPE_ARM64_ALL
+    push_u32(&mut out, 6);           // MH_DYLIB
+    push_u32(&mut out, lcs.len() as u32);
+    push_u32(&mut out, lc_all.len() as u32);
+    push_u32(&mut out, 0x0010_0085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS
+    push_u32(&mut out, 0);           // reserved
+    out.extend_from_slice(&lc_all);
+    while out.len() < PAGE_SIZE as usize {
+        out.push(0);
+    }
+
+    // Pointers section (padded to rodata_start)
+    out.extend_from_slice(pointers);
+    while (out.len() as u64) < layout.rodata_start {
+        out.push(0);
+    }
+
+    // Rodata section (padded to text_start)
+    out.extend_from_slice(rodata);
+    while (out.len() as u64) < layout.text_start {
+        out.push(0);
+    }
+
+    // Text section (padded to imports_start)
+    out.extend_from_slice(text);
+    while (out.len() as u64) < layout.imports_start {
+        out.push(0);
+    }
+
+    // Imports page (__DATA __got, 16 KiB)
+    out.extend_from_slice(&imports_page);
+
+    // Data section (padded to bss_start = linkedit_fileoff)
+    out.extend_from_slice(data);
+    while (out.len() as u64) < layout.bss_start {
+        out.push(0);
+    }
+
+    // __LINKEDIT: fixups + exports_trie + symtab + strtab + padding to code_sig_off
+    out.extend_from_slice(&fixups);
+    out.extend_from_slice(&exports_trie);
+    out.extend_from_slice(&symtab);
+    out.extend_from_slice(&strtab);
+    while (out.len() as u64) < code_sig_off {
+        out.push(0);
+    }
+
+    // Embedded ad-hoc Apple Silicon LC_CODE_SIGNATURE (execSegFlags = 0 for MH_DYLIB!)
+    let sig = sha256::build_code_signature_with_flags(&out, code_sig_off, layout.imports_start, false);
     out.extend_from_slice(&sig);
     Ok(out)
 }

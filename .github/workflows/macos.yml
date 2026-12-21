@@ -1,5 +1,5 @@
 # Builds the compiler on Apple Silicon from the last release, checks that it reproduces itself,
-# and runs the programs that it builds on macOS and on ARM64 Linux.
+# and runs the programs that it builds on ARM64 Linux, both static and with glibc and musl.
 name: macOS port
 
 on:
@@ -64,34 +64,13 @@ jobs:
       - name: Self-test
         run: ./rattle/bootstrap/macos/rattle-macos self-test
 
+      - name: Run the macOS programs
+        run: python3 -B rattle/bootstrap/macos/check_native.py build/rattle
+
       - name: Build the ARM64 Linux programs
         run: |
-          out="$PWD/build/linux"
-          mkdir -p "$out"
-          tests=bootstrap/macos/tests
-          cd rattle
-          build() {
-            local name=$1 source=$2 level=$3
-            shift 3
-            ../build/rattle build --unproved --target aarch64-linux "$@" \
-              --crate-name "$name" --output "$out/$name-$level" --threads 3 \
-              --library-crates core,os,access,heap,global,alloc,std \
-              core=library/core/src/lib.rt \
-              os=library/os/src/lib.rt,core \
-              global=library/global/src/lib.rt,core \
-              access=library/access/src/lib.rt,core,os \
-              alloc=library/alloc/src/lib.rt,core,global \
-              heap=library/heap/src/lib.rt,core,os,access,alloc \
-              std=library/std/src/lib.rt,core,os,access,heap,global,alloc \
-              "$name=$source,core,os,std"
-          }
-          for program in "suite $tests/linux_arm64_suite/src/main.rt" "fs_test $tests/fs_test/src/main.rt"; do
-            build $program baseline --baseline
-            build $program o3 -O3 --whole-program --no-fallback
-          done
-          ./bootstrap/macos/rattle-macos prove "$tests/proved_demo/proved_demo.rt" -o "$out/proved_demo" \
-            --proof "Lib.antt=$tests/proved_demo/proofs.antt" --target aarch64-linux
-          tar -C "$out" -cf ../build/linux.tar .
+          ./rattle/bootstrap/macos/tests/build_linux_tests.sh build/linux
+          tar -C build/linux -cf build/linux.tar .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -111,12 +90,4 @@ jobs:
       - name: Run
         run: |
           tar -xf linux.tar
-          for level in baseline o3; do
-            echo "== $level"
-            RATTLE_ARM64_TEST=verified_ok timeout 120 "./suite-$level" alpha beta42
-            timeout 60 "./fs_test-$level"
-          done
-          status=0
-          ./proved_demo || status=$?
-          echo "proved_demo: exit $status (expected 42)"
-          [ "$status" = 42 ]
+          ./run_linux_tests.sh
