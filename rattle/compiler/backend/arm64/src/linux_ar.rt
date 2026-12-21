@@ -160,13 +160,19 @@ fn encode_relas(relas: &[ElfRela]) -> Vec<u8> {
 pub fn emit_relocatable_object(
     text: &[u8],
     rodata: &[u8],
+    rodata_align: u64,
     data: &[u8],
+    data_align: u64,
     bss_size: u64,
+    bss_align: u64,
     exports: &[ExportedSymbol],
     external_imports: &[String],
     text_relas: &[ElfRela],
     data_relas: &[ElfRela],
 ) -> Vec<u8> {
+    let rodata_al = rodata_align.max(16);
+    let data_al = data_align.max(16);
+    let bss_al = bss_align.max(16);
     // 1. Build `.strtab` and `.symtab`
     let mut strtab: Vec<u8> = Vec::new();
     strtab.push(0);
@@ -254,8 +260,8 @@ pub fn emit_relocatable_object(
 
     // 3. Lay out sections
     let text_off = align_up(EHDR_SIZE, 16);
-    let rodata_off = align_up(text_off.wrapping_add(text.len() as u64), 16);
-    let data_off = align_up(rodata_off.wrapping_add(rodata.len() as u64), 16);
+    let rodata_off = align_up(text_off.wrapping_add(text.len() as u64), rodata_al);
+    let data_off = align_up(rodata_off.wrapping_add(rodata.len() as u64), data_al);
     let bss_off = data_off.wrapping_add(data.len() as u64);
     let rela_text_off = align_up(bss_off, 8);
     let rela_data_off = align_up(rela_text_off.wrapping_add(rela_text_bytes.len() as u64), 8);
@@ -330,11 +336,11 @@ pub fn emit_relocatable_object(
     // 1: .text
     push_shdr(&mut out, sn_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, text.len() as u64, 0, 0, 16, 0);
     // 2: .rodata
-    push_shdr(&mut out, sn_rodata, SHT_PROGBITS, SHF_ALLOC, 0, rodata_off, rodata.len() as u64, 0, 0, 16, 0);
+    push_shdr(&mut out, sn_rodata, SHT_PROGBITS, SHF_ALLOC, 0, rodata_off, rodata.len() as u64, 0, 0, rodata_al, 0);
     // 3: .data
-    push_shdr(&mut out, sn_data, SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, 0, data_off, data.len() as u64, 0, 0, 16, 0);
+    push_shdr(&mut out, sn_data, SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, 0, data_off, data.len() as u64, 0, 0, data_al, 0);
     // 4: .bss
-    push_shdr(&mut out, sn_bss, SHT_NOBITS, SHF_WRITE | SHF_ALLOC, 0, bss_off, bss_size, 0, 0, 16, 0);
+    push_shdr(&mut out, sn_bss, SHT_NOBITS, SHF_WRITE | SHF_ALLOC, 0, bss_off, bss_size, 0, 0, bss_al, 0);
     // 5: .note.GNU-stack (non-executable)
     push_shdr(&mut out, sn_gnustack, SHT_PROGBITS, 0, 0, bss_off, 0, 0, 0, 1, 0);
     // 6: .rela.text (sh_link=8 .symtab, sh_info=1 .text)

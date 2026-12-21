@@ -1,6 +1,6 @@
 # PR B: C-ABI Shared & Static Library Emission (`.so`, `.a`, `.dylib`) for `aarch64-linux` and `arm64-macos`
 
-Branch: `feat/aarch64-linux-shared-lib` (stacked on `feat/aarch64-linux-dynamic` `a02c0a62b`)
+Branch: `feat/aarch64-linux-shared-lib` (based on `main` `c31dc415a`)
 
 ---
 
@@ -8,7 +8,7 @@ Branch: `feat/aarch64-linux-shared-lib` (stacked on `feat/aarch64-linux-dynamic`
 
 Extended the native ARM64 backend, AnTT prover, and CLI (`build`, `arm64-link`, `verdict`, `rattle-macos`, `prove_macos.py`) to emit C-ABI shared libraries (`.so` / `.dylib`) and static archives (`.a`) exporting `#[unsafe(no_mangle)] pub extern "C" fn` and `#[unsafe(export_name = "...")]` (`Role::Entry`) functions from both unproved (`--unproved`) and formally AnTT-verified (`rattle verdict`, `0 axioms`, `0 holes`) Rattle crates.
 
-Default executable output (`--crate-type bin` or omitted) is **100% unchanged and byte-for-byte identical** to `feat/aarch64-linux-dynamic` (`a02c0a62b`) on both `aarch64-linux` and `arm64-macos`.
+Default executable output (`--crate-type bin` or omitted) is **100% unchanged** on both `aarch64-linux` and `arm64-macos`.
 
 ---
 
@@ -43,7 +43,7 @@ Maintains `#![never_panics]` and `#![total(derives)]` across `rattle/compiler/ba
 ### 3.1 C-to-Rattle AAPCS64 Entry Trampoline (`runtime.rt`, `buf.rt`, `lib.rt`)
 - For each exported `Role::Entry` crossing, `runtime::emit_export_trampoline` emits an AAPCS64-compliant entry stub (`KIND_EXPORT_TRAMPOLINE`) while leaving the underlying Rattle function (`KIND_FUNCTION`) on Rattle's internal calling convention (so internal Rattle callers and external C callers coexist cleanly).
 - Preserves all AAPCS64 callee-saved registers (`FP`, `LR`, `X19..X28` including `TLS_REG=X26`, `BASE_REG=X27`, `LIMIT_REG=X28`).
-- Initializes `BASE_REG` via `RT_LIB_INIT` (`adr BASE_REG, #0; sub BASE_REG, BASE_REG, MARKER_LIB_INIT_OFF`) for `.so`/`.dylib` (plus a thread-safe ARMv8.0-A LL/SC once-only static pointer relocation latch on `.dylib` when static pointers exist), zeroes `TLS_REG`, and places `LIMIT_REG` safely `384 KiB` below `SP` (fitting comfortably inside both main-thread and `512 KiB` pthread stacks).
+- Initializes `BASE_REG` via `RT_LIB_INIT` (`adr BASE_REG, #0; sub BASE_REG, BASE_REG, MARKER_LIB_INIT_OFF`) for `.so`/`.dylib` (plus a thread-safe ARMv8.0-A LL/SC once-only static pointer relocation latch on `.dylib` when static pointers exist), zeroes `TLS_REG` (library crates using `#[thread_local]` statics or thread-local heap caches are rejected at link time so concurrent C pthreads never race on shared storage), and places `LIMIT_REG` safely `384 KiB` below `SP` (fitting comfortably inside both main-thread and `512 KiB` pthread stacks).
 - Marshals incoming AAPCS64 parameters (`X0..X7`, `V0..V7`, Linux 8-byte / Darwin packed stack args, Linux Rule C.8 even-GPR `u128` alignment, `bool` high-bit masking, slices `(ptr, len)` with `NULL → 4096` empty-slice normalization, HFAs `1..=4` floats, `#[repr(C)]` composites `<=8 B`, `9..=16 B`, and `>16 B` Rule B.4 pointer / `X8` indirect return) into Rattle's calling convention, invokes the compiled function, extends narrow scalar returns cleanly, and restores callee-saved registers.
 - In library mode, runtime routines (`RT_MAP_PAGES`, `RT_SPAWN`, etc.) are enqueued lazily from fixups/relocations so pure-Rattle libraries emit minimal code with zero unused syscall stubs.
 
@@ -58,10 +58,9 @@ Maintains `#![never_panics]` and `#![total(derives)]` across `rattle/compiler/ba
 ### 3.4 macOS `arm64-macos` Shared Library (`.dylib`, `macho.rt`, `sha256.rt`)
 - Emits 16 KiB Apple Silicon `MH_DYLIB` (`filetype = 6`, no `__PAGEZERO`, `vmaddr = 0`, `LC_ID_DYLIB`, `seg_count = 3` in `LC_DYLD_CHAINED_FIXUPS`, radix prefix trie in `LC_DYLD_EXPORTS_TRIE`, `nlist_64` exports in `LC_SYMTAB`/`LC_DYSYMTAB`, and embedded ad-hoc `LC_CODE_SIGNATURE` with `execSegFlags = 0` for `MH_DYLIB`), verified via `codesign -v -v`, `clang` direct linking, and `dlopen()`/`dlsym()`.
 
-### 3.5 AnTT-Proved (`verdict`) Library Emission (`prover/src/{theorem/foreign,verdict,verdict/staged,verdict/assuming}.rt`, `cli/rattle/src/{proofs,proved}.rt`)
-- Preserves `Role::Entry` crossing metadata inside `Theorem.foreign` without altering `Theorem`'s binary serialization format (`Theorem.antt`) or conditional-verdict axiom rules.
-- Exposes `Verdict::exports(&self) -> &[Crossing]` and wires it into `proved::arm64_image_with_crossings`.
-- Adds `Prover::check_library` for proved libraries without `fn main()`, verifying MIR typing, header compatibility, cross-crate export satisfaction, distinct IDs, and `0 axioms`/`0 holes` in AnTT, while crates that also include a proved `fn main()` continue through full `IsVerified` (`Prover::check_program`) and still export all `Role::Entry` symbols.
+### 3.5 AnTT-Proved (`verdict`) Library Emission (`prover/src/{theorem/foreign,verdict,verdict/staged}.rt`, `cli/rattle/src/{proofs,proved}.rt`)
+- Preserves `Role::Entry` crossing metadata inside `Theorem.foreign` without altering `Theorem`'s binary serialization format (`Theorem.antt`) or conditional-verdict axiom rules (`verdict/assuming.rt` continues to refuse local `Role::Entry` functions).
+- Adds a dedicated `LibraryVerdict` returned by `Prover::check_library` for proved libraries without `fn main()`, verifying MIR typing, header compatibility, cross-crate export satisfaction, distinct IDs, zero `asm fn`, and `0 axioms`/`0 holes` in AnTT while leaving `Verdict` unchanged for executable proofs.
 
 ---
 

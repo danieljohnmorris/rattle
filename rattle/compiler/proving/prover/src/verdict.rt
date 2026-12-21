@@ -56,11 +56,49 @@ pub struct Verdict<level l> logic l {
     references: Unit,
     kept: Vec<Name>,
     axioms: Vec<String>,
-    exports: Vec<Crossing>,
     pub ghost was_checked: {
         ∥ (WasChecked {l}) crates main limits uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
+}
+
+/// MIR for a mainless library crate whose contracts, MIR typing, cross-crate links,
+/// and zero-axiom proofs were checked by antt (separate from `Verdict`, which certifies `main`).
+#[derive(Drop)]
+pub struct LibraryVerdict {
+    crates: Vec<Unit>,
+    main: ItemId,
+    limits: CompilationConfig,
+    axioms: Vec<String>,
+    exports: Vec<Crossing>,
+}
+
+impl LibraryVerdict {
+    #[total]
+    pub fn crates(&self) -> &[Unit] {
+        self.crates.as_slice()
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId {
+        self.main
+    }
+
+    #[total]
+    pub fn axioms(&self) -> &[String] {
+        self.axioms.as_slice()
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig {
+        self.limits
+    }
+
+    /// Exported `Role::Entry` C-ABI crossings collected from the verified crates' theorems.
+    #[total]
+    pub fn exports(&self) -> &[Crossing] {
+        self.exports.as_slice()
+    }
 }
 
 #[never_panics]
@@ -134,7 +172,6 @@ impl Prover {
             }
         };
 
-        let exports = collect_exports(&theorems);
         Ok(Verdict {
             crates: mir_of(layers),
             main: main_of(main_crate),
@@ -144,13 +181,12 @@ impl Prover {
             references: routines.references(),
             kept: routines.kept(),
             axioms,
-            exports,
         })
     }
 
     /// Link and check a proved library (no `main` required) exporting `extern "C"` functions.
     /// Verifies MIR typing, header compatibility, cross-crate contract exports, distinct IDs,
-    /// and zero logic axioms/holes in AnTT.
+    /// MIR quoting, and zero logic axioms/holes in AnTT.
     pub fn check_library(
         &self,
         mut theorems: Vec<Theorem>,
@@ -158,7 +194,7 @@ impl Prover {
         main_crate: &str,
         limits: CompilationConfig,
         allows_avx512: bool,
-    ) -> Result<Verdict, Vec<Error>>
+    ) -> Result<LibraryVerdict, Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
         owners::check_program(&theorems)?;
@@ -167,6 +203,20 @@ impl Prover {
         missing.append(&mut find_too_deep(&theorems, limits));
         if !missing.is_empty() {
             return Err(missing);
+        }
+
+        // Library verdicts do not run `are_only_called` or lower x86 `asm fn` routines.
+        let mut asm_errors = Vec::new();
+        for theorem in &theorems {
+            for it in theorem.assembly.as_slice() {
+                asm_errors.push(Error::NoAxiom(
+                    it.name().clone(),
+                    Name::new("a library verdict doesn't allow `asm fn`"),
+                ));
+            }
+        }
+        if !asm_errors.is_empty() {
+            return Err(asm_errors);
         }
 
         let stacked = stack(&theorems)?;
@@ -180,22 +230,20 @@ impl Prover {
         add_typing_with(&mut project, &theorems, &routines, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
-        let (layers, assembled) = (layers_of(&stacked), routines.assembled());
-        let uses_avx512 = assembling::uses_avx512(&assembled, allows_avx512);
+        let layers = layers_of(&stacked);
         quoting::add_all(&mut project, &layers);
 
         let mut program = Module::new();
         program.take_level();
         let host = Host {
             limits,
-            has_routines: !assembled.is_empty(),
+            has_routines: false,
             has_imports: false,
         };
         define_crates(&mut program, &theorems, added);
         check_library_links(&mut program, &stacked, &host);
         quoting::check_same(&mut program, &layers);
         all_for_the_build(&mut program);
-        assembling::define(&mut program, &assembled, uses_avx512);
         project.add_module(program_path(), program);
 
         let axioms = match self.check_generated(project) {
@@ -207,14 +255,10 @@ impl Prover {
         };
 
         let exports = collect_exports(&theorems);
-        Ok(Verdict {
+        Ok(LibraryVerdict {
             crates: mir_of(layers),
             main: main_of(main_crate),
             limits,
-            uses_avx512,
-            assembly: assembling::code_of(assembled),
-            references: routines.references(),
-            kept: routines.kept(),
             axioms,
             exports,
         })
@@ -277,12 +321,6 @@ impl Verdict {
         ensures { result ≡ self.now.limits }
     {
         self.limits
-    }
-
-    /// Exported `Role::Entry` C-ABI crossings collected from the verified crates' theorems.
-    #[total]
-    pub fn exports(&self) -> &[Crossing] {
-        self.exports.as_slice()
     }
 
     /// Whether the machine code may use AVX-512.
