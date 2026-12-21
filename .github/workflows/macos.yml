@@ -34,11 +34,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # The AnTT library comes from the release too, so this does not test changes to its Rust code.
+      # The release's AnTT library only runs this compiler; the rebuild builds its own from antt/.
       - name: Download the bootstrap compiler
         env:
-          TAG: v0.1.3-arm64-macos
-          SHA256: d9e568c10e820b5a668ec6dab0b3279d76e84242a28b14b96c6b6e0050ea1510
+          TAG: v0.1.4-arm64-macos
+          SHA256: ae72242612aa5ad8d2f1de34eff75f90ff650eef492658933acc55209da75dcf
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/rattle.tar.gz" \
             "https://github.com/xymoxy/rattle/releases/download/$TAG/rattle-$TAG.tar.gz"
@@ -58,8 +58,17 @@ jobs:
         working-directory: antt
         run: cargo build --release --locked --bin antt
 
-      - name: Rebuild the compiler until it reproduces itself
-        run: python3 -B rattle/bootstrap/macos/rebuild_local.py
+      # Cargo still rebuilds antt's own crates, since checkout gives them new times; this keeps the others.
+      - name: Restore the AnTT library's Cargo build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            build/cargo-macos-facade
+          key: facade-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('antt/Cargo.lock', 'antt/rust-toolchain.toml') }}
+
+      - name: Rebuild the compiler and the AnTT library until the compiler reproduces itself
+        run: python3 -B rattle/bootstrap/macos/rebuild_local.py --facade-from-source
 
       - name: Self-test
         run: ./rattle/bootstrap/macos/rattle-macos self-test
