@@ -47,7 +47,7 @@ pub fn write_executable(
         Target::X86_64Linux => None,
     };
     if let Some(os) = arm64_os {
-        let image = proved::arm64_image(os, arguments, program, arguments.image, pool)?;
+        let image = proved::arm64_image(os, arguments, program, &arguments.images, pool)?;
         if matches!(arguments.crate_type, CrateType::Staticlib) {
             return disk::write(arguments.output, &image);
         }

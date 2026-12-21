@@ -55,7 +55,7 @@ pub fn write_executable(
         for export in verdict.exports() {
             crossings.push(export);
         }
-        let image = arm64_image_with_crossings(os, arguments, program, &crossings, None, pool)?;
+        let image = arm64_image_with_crossings(os, arguments, program, &crossings, &[], pool)?;
         if matches!(arguments.crate_type, CrateType::Staticlib) {
             return disk::write(arguments.output, &image);
         }
@@ -81,10 +81,10 @@ pub fn arm64_image(
     os: arm64_macos::Arm64Os,
     arguments: &Arguments<'_>,
     program: Program<'_>,
-    dylib: Option<&str>,
+    dylibs: &[&str],
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
-    arm64_image_with_crossings(os, arguments, program, &[], dylib, pool)
+    arm64_image_with_crossings(os, arguments, program, &[], dylibs, pool)
 }
 
 #[never_panics]
@@ -94,7 +94,7 @@ pub fn arm64_image_with_crossings(
     arguments: &Arguments<'_>,
     program: Program<'_>,
     extra_crossings: &[&arm64_macos::Crossing],
-    dylib: Option<&str>,
+    dylibs: &[&str],
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
     let is_bin = matches!(arguments.crate_type, CrateType::Bin);
@@ -129,7 +129,7 @@ pub fn arm64_image_with_crossings(
         program.crates,
         extra_crossings,
         arguments.crate_name,
-        dylib,
+        dylibs,
         arguments.dynamic_linker,
         effective_soname(arguments),
         program.limits,

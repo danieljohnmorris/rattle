@@ -400,7 +400,7 @@ impl Build {
             .compile(
                 &units,
                 arguments.crate_name,
-                arguments.image,
+                &arguments.images,
                 arguments.dynamic_linker,
             )?;
         disk::write_executable_bytes(arguments.output, &image)?;

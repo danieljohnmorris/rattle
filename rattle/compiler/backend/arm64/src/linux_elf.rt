@@ -261,7 +261,27 @@ fn contains_str(list: &[String], target: &str) -> bool {
     false
 }
 
-/// Split an optional `--image <path>` into `(DT_NEEDED list, optional DT_RUNPATH)`.
+#[partial]
+fn push_unique(list: &mut Vec<String>, item: &str) {
+    if !contains_str(list, item) {
+        list.push(String::from(item));
+    }
+}
+
+#[partial]
+fn contains_byte(s: &str, needle: u8) -> bool {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if *bytes.get(i).unwrap_or(&0) == needle {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
+/// Split zero or more `--image <path>` flags into `(DT_NEEDED list, deduplicated safe DT_RUNPATH dirs)`.
 ///
 /// Appends the system C/math/pthread sonames matching the target `LinuxLibc` flavor:
 /// - `Glibc`: `libc.so.6`, `libm.so.6`, `libpthread.so.0`
@@ -269,80 +289,87 @@ fn contains_str(list: &[String], target: &str) -> bool {
 /// - `Bionic`: `libc.so`, `libm.so`
 #[partial]
 fn resolve_needed_and_runpath(
-    foreign_lib: Option<&str>,
+    foreign_libs: &[&str],
     libc: LinuxLibc,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Vec<String>) {
     let mut needed: Vec<String> = Vec::new();
-    let mut runpath: Option<String> = None;
+    let mut runpath_dirs: Vec<String> = Vec::new();
+    let mut needs_origin = false;
 
-    if let Some(path) = foreign_lib {
-        if !path.is_empty() {
-            let bytes = path.as_bytes();
-            let mut last_slash: Option<usize> = None;
-            let mut idx: usize = 0;
-            while idx < bytes.len() {
-                if *bytes.get(idx).unwrap_or(&0) == b'/' {
-                    last_slash = Some(idx);
+    let mut fi: usize = 0;
+    while fi < foreign_libs.len() {
+        if let Some(&path) = foreign_libs.get(fi) {
+            if !path.is_empty() {
+                let bytes = path.as_bytes();
+                let mut last_slash: Option<usize> = None;
+                let mut idx: usize = 0;
+                while idx < bytes.len() {
+                    if *bytes.get(idx).unwrap_or(&0) == b'/' {
+                        last_slash = Some(idx);
+                    }
+                    idx = idx.wrapping_add(1);
                 }
-                idx = idx.wrapping_add(1);
-            }
-            if let Some(slash) = last_slash {
-                let dir = path.get(0..slash).unwrap_or("");
-                let base = path.get(slash.wrapping_add(1)..).unwrap_or("");
-                if !base.is_empty() {
-                    needed.push(String::from(base));
-                    let is_origin_dir = dir == "$ORIGIN" || dir.get(0..8) == Some("$ORIGIN/");
-                    let is_abs_dir = *dir.as_bytes().get(0).unwrap_or(&0) == b'/';
-                    if is_origin_dir {
-                        runpath = Some(String::from(dir));
-                    } else if is_abs_dir {
-                        runpath = Some(format!("{dir}:$ORIGIN"));
+                if let Some(slash) = last_slash {
+                    let dir = if slash == 0 {
+                        "/"
                     } else {
-                        // Never emit `.` or relative working-directory paths into DT_RUNPATH:
-                        // glibc/musl search DT_RUNPATH before system libraries, so a relative
-                        // entry would allow CWD library hijacking. `$ORIGIN` alone resolves
-                        // libraries placed beside the executable safely.
-                        runpath = Some(String::from("$ORIGIN"));
+                        path.get(0..slash).unwrap_or("")
+                    };
+                    let base = path.get(slash.wrapping_add(1)..).unwrap_or("");
+                    if !base.is_empty() {
+                        push_unique(&mut needed, base);
+                        let safe_dir = !contains_byte(dir, b':') && !contains_byte(dir, 0);
+                        let is_origin_dir = dir == "$ORIGIN"
+                            || dir.get(0..8) == Some("$ORIGIN/")
+                            || dir == "${ORIGIN}"
+                            || dir.get(0..10) == Some("${ORIGIN}/");
+                        let is_abs_dir = *dir.as_bytes().get(0).unwrap_or(&0) == b'/';
+                        if safe_dir && is_origin_dir {
+                            push_unique(&mut runpath_dirs, dir);
+                        } else if safe_dir && is_abs_dir {
+                            push_unique(&mut runpath_dirs, dir);
+                            needs_origin = true;
+                        } else {
+                            // Never emit `.` or relative working-directory paths (or `:`-bearing
+                            // directories that split into empty/relative segments) into DT_RUNPATH:
+                            // glibc/musl search DT_RUNPATH before system libraries, so a relative
+                            // entry would allow CWD library hijacking. `$ORIGIN` alone resolves
+                            // libraries placed beside the executable safely.
+                            needs_origin = true;
+                        }
+                    } else {
+                        push_unique(&mut needed, path);
+                        needs_origin = true;
                     }
                 } else {
-                    needed.push(String::from(path));
-                    runpath = Some(String::from("$ORIGIN"));
+                    push_unique(&mut needed, path);
+                    needs_origin = true;
                 }
-            } else {
-                needed.push(String::from(path));
-                runpath = Some(String::from("$ORIGIN"));
             }
         }
+        fi = fi.wrapping_add(1);
+    }
+
+    if needs_origin {
+        push_unique(&mut runpath_dirs, "$ORIGIN");
     }
 
     match libc {
         LinuxLibc::Glibc => {
-            if !contains_str(&needed, "libc.so.6") {
-                needed.push(String::from("libc.so.6"));
-            }
-            if !contains_str(&needed, "libm.so.6") {
-                needed.push(String::from("libm.so.6"));
-            }
-            if !contains_str(&needed, "libpthread.so.0") {
-                needed.push(String::from("libpthread.so.0"));
-            }
+            push_unique(&mut needed, "libc.so.6");
+            push_unique(&mut needed, "libm.so.6");
+            push_unique(&mut needed, "libpthread.so.0");
         }
         LinuxLibc::Musl => {
-            if !contains_str(&needed, "libc.musl-aarch64.so.1") {
-                needed.push(String::from("libc.musl-aarch64.so.1"));
-            }
+            push_unique(&mut needed, "libc.musl-aarch64.so.1");
         }
         LinuxLibc::Bionic => {
-            if !contains_str(&needed, "libc.so") {
-                needed.push(String::from("libc.so"));
-            }
-            if !contains_str(&needed, "libm.so") {
-                needed.push(String::from("libm.so"));
-            }
+            push_unique(&mut needed, "libc.so");
+            push_unique(&mut needed, "libm.so");
         }
     }
 
-    (needed, runpath)
+    (needed, runpath_dirs)
 }
 
 /// Compute 64 KiB-aligned static-PIE ELF64 layout offsets.
@@ -400,7 +427,7 @@ pub fn compute_dynamic_layout(
     bss_bytes: u64,
     locals_bytes: u64,
     imports: &[String],
-    foreign_lib: Option<&str>,
+    foreign_libs: &[&str],
     dynamic_linker: Option<&str>,
 ) -> (LayoutOffsets, DynamicPlan) {
     let libc = detect_libc(dynamic_linker);
@@ -409,7 +436,7 @@ pub fn compute_dynamic_layout(
     interp_bytes.extend_from_slice(interp_str.as_bytes());
     interp_bytes.push(0);
 
-    let (needed, runpath) = resolve_needed_and_runpath(foreign_lib, libc);
+    let (needed, runpath_dirs) = resolve_needed_and_runpath(foreign_libs, libc);
 
     // Build `.dynstr` and record offsets for DT_NEEDED, DT_RUNPATH, and `.dynsym`
     let mut dynstr_bytes: Vec<u8> = Vec::new();
@@ -426,9 +453,18 @@ pub fn compute_dynamic_layout(
         i = i.wrapping_add(1);
     }
 
-    let runpath_off = if let Some(ref rp) = runpath {
+    let runpath_off = if !runpath_dirs.is_empty() {
         let off = dynstr_bytes.len() as u64;
-        dynstr_bytes.extend_from_slice(rp.as_bytes());
+        let mut ri: usize = 0;
+        while ri < runpath_dirs.len() {
+            if let Some(dir) = runpath_dirs.get(ri) {
+                if ri > 0 {
+                    dynstr_bytes.push(b':');
+                }
+                dynstr_bytes.extend_from_slice(dir.as_bytes());
+            }
+            ri = ri.wrapping_add(1);
+        }
         dynstr_bytes.push(0);
         Some(off)
     } else {
@@ -970,14 +1006,14 @@ pub fn compute_shared_layout(
     locals_bytes: u64,
     imports: &[String],
     export_names: &[String],
-    foreign_lib: Option<&str>,
+    foreign_libs: &[&str],
     soname: Option<&str>,
     libc: LinuxLibc,
 ) -> (LayoutOffsets, SharedPlan) {
-    let (needed, runpath) = if imports.is_empty() && foreign_lib.is_none() {
-        (Vec::new(), None)
+    let (needed, runpath_dirs) = if imports.is_empty() && foreign_libs.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        resolve_needed_and_runpath(foreign_lib, libc)
+        resolve_needed_and_runpath(foreign_libs, libc)
     };
 
     let mut dynstr_bytes: Vec<u8> = Vec::new();
@@ -1007,9 +1043,18 @@ pub fn compute_shared_layout(
         i = i.wrapping_add(1);
     }
 
-    let runpath_off = if let Some(ref rp) = runpath {
+    let runpath_off = if !runpath_dirs.is_empty() {
         let off = dynstr_bytes.len() as u64;
-        dynstr_bytes.extend_from_slice(rp.as_bytes());
+        let mut ri: usize = 0;
+        while ri < runpath_dirs.len() {
+            if let Some(dir) = runpath_dirs.get(ri) {
+                if ri > 0 {
+                    dynstr_bytes.push(b':');
+                }
+                dynstr_bytes.extend_from_slice(dir.as_bytes());
+            }
+            ri = ri.wrapping_add(1);
+        }
         dynstr_bytes.push(0);
         Some(off)
     } else {

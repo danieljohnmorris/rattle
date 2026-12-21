@@ -139,15 +139,78 @@ pub(crate) fn extract_crossing(id: ItemId, st: &Static<'_>) -> Option<Crossing> 
     None
 }
 
+const DARWIN_LIBSYSTEM: &str = "/usr/lib/libSystem.B.dylib";
+
+#[partial]
+fn has_nul_byte(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if *bytes.get(i).unwrap_or(&0) == 0 {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
+#[partial]
+pub(crate) fn dedup_non_empty<'a>(items: &[&'a str]) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        if let Some(&item) = items.get(i) {
+            if !item.is_empty() && !has_nul_byte(item) {
+                let mut seen = false;
+                let mut j: usize = 0;
+                while j < out.len() {
+                    if let Some(&prev) = out.get(j) {
+                        if prev == item {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    j = j.wrapping_add(1);
+                }
+                if !seen {
+                    out.push(item);
+                }
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+/// Separate `/usr/lib/libSystem.B.dylib` (already emitted at Mach-O ordinal 1) from additional
+/// foreign dylibs so macOS 15+ `dyld` never rejects a duplicate `LC_LOAD_DYLIB` entry.
+#[partial]
+pub(crate) fn split_darwin_dylibs<'a>(dedup: &[&'a str]) -> (bool, Vec<&'a str>) {
+    let mut has_libsystem = false;
+    let mut extra: Vec<&'a str> = Vec::new();
+    let mut i: usize = 0;
+    while i < dedup.len() {
+        if let Some(&item) = dedup.get(i) {
+            if item == DARWIN_LIBSYSTEM {
+                has_libsystem = true;
+            } else {
+                extra.push(item);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    (has_libsystem, extra)
+}
+
 /// Compile a full program's MIR [`Unit`]s into a self-signed native Apple Silicon ARM64 Mach-O binary.
 #[partial]
 pub fn compile_program(
     crates: &[Unit],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
-    compile_program_for(Arm64Os::Macos, crates, main_crate, foreign_dylib, limits)
+    compile_program_for(Arm64Os::Macos, crates, main_crate, foreign_dylibs, limits)
 }
 
 /// Compile a full program's MIR [`Unit`]s for the selected ARM64 OS (`Macos` Mach-O or `Linux` static/dynamic-PIE ELF64)
@@ -157,10 +220,10 @@ pub fn compile_program_for(
     os: Arm64Os,
     crates: &[Unit],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
-    compile_program_for_cpu(os, os.default_cpu(), crates, main_crate, foreign_dylib, limits)
+    compile_program_for_cpu(os, os.default_cpu(), crates, main_crate, foreign_dylibs, limits)
 }
 
 /// Compile a full program's MIR [`Unit`]s for the selected ARM64 OS and explicit [`Arm64Cpu`] profile.
@@ -170,10 +233,10 @@ pub fn compile_program_for_cpu(
     cpu: Arm64Cpu,
     crates: &[Unit],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
-    compile_program_for_with_linker(os, cpu, crates, main_crate, foreign_dylib, None, limits)
+    compile_program_for_with_linker(os, cpu, crates, main_crate, foreign_dylibs, None, limits)
 }
 
 /// Compile a full program's MIR [`Unit`]s with an optional ELF `PT_INTERP` dynamic linker path.
@@ -183,7 +246,7 @@ pub fn compile_program_for_with_linker(
     cpu: Arm64Cpu,
     crates: &[Unit],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     dynamic_linker: Option<&str>,
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
@@ -195,7 +258,7 @@ pub fn compile_program_for_with_linker(
         crates,
         &[],
         main_crate,
-        foreign_dylib,
+        foreign_dylibs,
         dynamic_linker,
         None,
         limits,
@@ -214,7 +277,7 @@ pub fn compile_program_with_crossings(
     original_crates: &[Unit],
     extra_crossings: &[&Crossing],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
     emit_program(
@@ -225,7 +288,7 @@ pub fn compile_program_with_crossings(
         original_crates,
         extra_crossings,
         main_crate,
-        foreign_dylib,
+        foreign_dylibs,
         None,
         None,
         limits,
@@ -242,7 +305,7 @@ pub fn compile_program_with_crossings_and_linker(
     original_crates: &[Unit],
     extra_crossings: &[&Crossing],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     dynamic_linker: Option<&str>,
     limits: CompilationConfig,
 ) -> Result<Vec<u8>, String> {
@@ -254,7 +317,7 @@ pub fn compile_program_with_crossings_and_linker(
         original_crates,
         extra_crossings,
         main_crate,
-        foreign_dylib,
+        foreign_dylibs,
         dynamic_linker,
         None,
         limits,
@@ -272,7 +335,7 @@ pub fn compile_with_options(
     original_crates: &[Unit],
     extra_crossings: &[&Crossing],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     dynamic_linker: Option<&str>,
     soname: Option<&str>,
     limits: CompilationConfig,
@@ -285,7 +348,7 @@ pub fn compile_with_options(
         original_crates,
         extra_crossings,
         main_crate,
-        foreign_dylib,
+        foreign_dylibs,
         dynamic_linker,
         soname,
         limits,
@@ -356,7 +419,7 @@ fn emit_program(
     original_crates: &[Unit],
     extra_crossings: &[&Crossing],
     main_crate: &str,
-    foreign_dylib: Option<&str>,
+    foreign_dylibs: &[&str],
     dynamic_linker: Option<&str>,
     soname: Option<&str>,
     limits: CompilationConfig,
@@ -366,6 +429,8 @@ fn emit_program(
     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
     let linux_libc = linux_elf::detect_libc(dynamic_linker);
     let is_bionic = matches!(linux_libc, linux_elf::LinuxLibc::Bionic);
+    let dedup_dylibs = dedup_non_empty(foreign_dylibs);
+    let (darwin_has_libsystem, darwin_extra_dylibs) = split_darwin_dylibs(&dedup_dylibs);
     let is_library = !matches!(output_kind, Arm64OutputKind::Executable);
     let relocatable = matches!(output_kind, Arm64OutputKind::StaticLib);
 
@@ -556,7 +621,8 @@ fn emit_program(
     let mut linux_imports: Vec<String> = Vec::new();
     let mut foreign_got_by_sym: HashMap<String, u32> = HashMap::new();
     let mut uses_foreign_dylib = false;
-    let mut linux_dynamic = is_linux && !is_library && (foreign_dylib.is_some() || dynamic_linker.is_some());
+    let mut linux_dynamic =
+        is_linux && !is_library && (!dedup_dylibs.is_empty() || dynamic_linker.is_some());
 
     let mut i: usize = 0;
     if is_linux {
@@ -859,13 +925,13 @@ fn emit_program(
                 if !is_library {
                     linux_dynamic = true;
                 }
-                if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
+                if matches!(crossing.role(), Role::ShimImport) && dedup_dylibs.is_empty() {
                     return Err(format!(
                         "error: foreign function `{}` requires `--image <shared-library>`",
                         crossing.name().as_str()
                     ));
                 }
-                if foreign_dylib.is_some() {
+                if !dedup_dylibs.is_empty() {
                     uses_foreign_dylib = true;
                 }
                 let linux_sym = String::from(sym.as_str());
@@ -883,16 +949,28 @@ fn emit_program(
                     slot
                 } else {
                     let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                        || foreign_dylib.is_some();
+                        || !darwin_extra_dylibs.is_empty();
                     let ordinal: u8 = if needs_dylib {
-                        if foreign_dylib.is_none() {
+                        if darwin_extra_dylibs.is_empty() && !darwin_has_libsystem {
                             return Err(format!(
                                 "error: foreign function `{}` requires `--image <dylib>`",
                                 crossing.name().as_str()
                             ));
                         }
-                        uses_foreign_dylib = true;
-                        2
+                        if darwin_extra_dylibs.is_empty() {
+                            // Only `/usr/lib/libSystem.B.dylib` was specified via `--image`.
+                            1
+                        } else {
+                            uses_foreign_dylib = true;
+                            if darwin_extra_dylibs.len() > 1 || darwin_has_libsystem {
+                                // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) resolves foreign symbols across
+                                // every loaded `--image` dylib (and libSystem when also requested).
+                                // Note: libSystem precedes user dylibs in flat-namespace search order.
+                                0xFE
+                            } else {
+                                2
+                            }
+                        }
                     } else {
                         1
                     };
@@ -993,7 +1071,7 @@ fn emit_program(
             original_crates,
             extra_crossings,
             main_crate,
-            foreign_dylib,
+            foreign_dylibs,
             dynamic_linker,
             soname,
             limits,
@@ -1263,11 +1341,6 @@ fn emit_program(
 
     let layout = if is_linux {
         if is_library {
-            let active_linux_lib = if uses_foreign_dylib || foreign_dylib.is_some() {
-                foreign_dylib
-            } else {
-                None
-            };
             let (l, plan) = linux_elf::compute_shared_layout(
                 pointers_len,
                 rodata_size,
@@ -1277,17 +1350,17 @@ fn emit_program(
                 locals_size,
                 &linux_imports,
                 &export_names_vec,
-                active_linux_lib,
+                dedup_dylibs.as_slice(),
                 soname,
                 linux_libc,
             );
             linux_shared_plan = Some(plan);
             l
         } else if linux_dynamic {
-            let active_linux_lib = if uses_foreign_dylib || foreign_dylib.is_some() {
-                foreign_dylib
+            let active_linux_libs: &[&str] = if !dedup_dylibs.is_empty() {
+                dedup_dylibs.as_slice()
             } else {
-                None
+                &[]
             };
             let (l, plan) = linux_elf::compute_dynamic_layout(
                 pointers_len,
@@ -1297,7 +1370,7 @@ fn emit_program(
                 bss_size,
                 locals_size,
                 &linux_imports,
-                active_linux_lib,
+                active_linux_libs,
                 dynamic_linker,
             );
             linux_dyn_plan = Some(plan);
@@ -1545,10 +1618,10 @@ fn emit_program(
         return Ok(image);
     }
 
-    let active_dylib = if uses_foreign_dylib {
-        foreign_dylib
+    let active_dylibs: &[&str] = if uses_foreign_dylib {
+        darwin_extra_dylibs.as_slice()
     } else {
-        None
+        &[]
     };
     if is_library {
         let default_install = format!("lib{main_crate}.dylib");
@@ -1561,12 +1634,12 @@ fn emit_program(
             &text_bytes,
             &data_bytes,
             &imports,
-            active_dylib,
+            active_dylibs,
             install_name,
-        );
+        )?;
         return Ok(image);
     }
-    let image = macho::emit_executable(
+    macho::emit_executable(
         layout,
         entry_offset,
         &pointers_bytes,
@@ -1574,7 +1647,6 @@ fn emit_program(
         &text_bytes,
         &data_bytes,
         &imports,
-        active_dylib,
-    );
-    Ok(image)
+        active_dylibs,
+    )
 }

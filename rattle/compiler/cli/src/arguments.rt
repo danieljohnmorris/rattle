@@ -56,7 +56,8 @@ options:
   --codegen-interface FILE  the codegen interface of a dependency
   --codegen-output FILE     where the interface step also writes the codegen interface
   --export-output FILE      where the bodies step also writes what `export` would
-  --image FILE              what the system's linker made of the imports, foreign code and libc
+  --image FILE              what the system's linker made of the imports, foreign code and libc;
+                            repeatable on ARM64 targets (`arm64-macos` and `aarch64-linux`)
   --axiom PATH              let a verdict with an --image take the contracts of the foreign
                             functions in a crate or MODULE::*, or of this one, as axioms
   --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
@@ -222,7 +223,7 @@ pub struct Arguments<'a> {
     pub codegen_interfaces: Vec<&'a str>,
     pub codegen_output: Option<&'a str>,
     pub export_output: Option<&'a str>,
-    pub image: Option<&'a str>,
+    pub images: Vec<&'a str>,
     pub axioms: Vec<&'a str>,
     /// Their names have dots, unlike a foreign function's path.
     pub logic_axioms: Vec<&'a str>,
@@ -284,7 +285,7 @@ impl<'a> Arguments<'a> {
             codegen_interfaces: Vec::new(),
             codegen_output: None,
             export_output: None,
-            image: None,
+            images: Vec::new(),
             axioms: Vec::new(),
             logic_axioms: Vec::new(),
             logic: Vec::new(),
@@ -479,7 +480,8 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_processor(&self) -> Result<(), String> {
-        let is_used = matches!(self.step, Step::Theorem | Step::Verdict) && self.image.is_none();
+        let is_used =
+            matches!(self.step, Step::Theorem | Step::Verdict) && self.images.is_empty();
         if self.uses_avx512 && !is_used {
             return Err(String::from(
                 "error: only `theorem`, and `verdict` with no `--image`, take this `--processor`",
@@ -489,7 +491,7 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_mir(&self) -> Result<(), String> {
-        if self.writes_mir && (self.image.is_some() || !matches!(self.step, Step::Verdict)) {
+        if self.writes_mir && (!self.images.is_empty() || !matches!(self.step, Step::Verdict)) {
             return Err(String::from("error: only a verdict with no `--image` takes `--mir`"));
         }
         Ok(())
@@ -570,7 +572,7 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_image(&self) -> Result<(), String> {
-        if self.image.is_some()
+        if !self.images.is_empty()
             && !matches!(
                 self.step,
                 Step::Link | Step::Verdict | Step::Arm64Link | Step::Build
@@ -580,8 +582,15 @@ impl<'a> Arguments<'a> {
                 "error: only `link`, `arm64-link`, `build` and `verdict` take an `--image`",
             ));
         }
+        if self.images.len() > 1
+            && (matches!(self.target, Target::X86_64Linux) || matches!(self.step, Step::Link))
+        {
+            return Err(String::from(
+                "error: multiple `--image` flags are only supported by `build`, `arm64-link` and `verdict` on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+            ));
+        }
         if !self.axioms.is_empty()
-            && (self.image.is_none() || !matches!(self.step, Step::Verdict))
+            && (self.images.is_empty() || !matches!(self.step, Step::Verdict))
         {
             return Err(String::from(
                 "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
@@ -608,6 +617,10 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    pub fn single_image(&self) -> Option<&'a str> {
+        self.images.first().copied()
+    }
+
     /// A step also reads source files that no argument names.
     fn may_read(&self, path: &str) -> bool {
         path.ends_with(".rt")
@@ -621,7 +634,7 @@ impl<'a> Arguments<'a> {
             || has_name(&self.contracts, path)
             || has_name(&self.records, path)
             || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
+            || has_name(&self.images, path)
             || matches!(self.logic_hashes, Some(it) if it == path)
             || matches!(self.profile, Some(it) if it == path)
     }
@@ -705,7 +718,10 @@ impl<'a> Arguments<'a> {
             "--codegen-output" if value.ends_with(".rtc") => self.codegen_output = Some(value),
             "--codegen-output" => return Err(format!("error: {value} doesn't end in `.rtc`")),
             "--if-io-tests" => self.if_io_tests.push(value),
-            "--image" => self.image = Some(value),
+            "--image" if value.is_empty() => {
+                return Err(String::from("error: `--image` requires a non-empty path"));
+            }
+            "--image" => self.images.push(value),
             "--axiom" if value.contains(".") => self.logic_axioms.push(value),
             "--axiom" => self.axioms.push(value),
             "--logic" => self.logic.push(value),
