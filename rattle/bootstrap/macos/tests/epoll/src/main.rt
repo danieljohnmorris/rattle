@@ -73,6 +73,11 @@ fn check_epoll_and_fcntl() -> u8 {
     let pr = read_u32_le(&pbytes, 0);
     let pw = read_u32_le(&pbytes, 4);
 
+    // 0. epoll_create1(0) also succeeds (no flags).
+    let ep0_raw = linux::epoll_create1(0);
+    if ep0_raw < 0 { return 63; }
+    unsafe { linux::close(ep0_raw as u32); }
+
     // 1. epoll_ctl_del and epoll_ctl_mod on an unregistered fd return -ENOENT.
     if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, pr) != ENOENT { return 3; }
     let ev_probe = make_event(EPOLLIN, 0x9999);
@@ -130,6 +135,12 @@ fn check_epoll_and_fcntl() -> u8 {
     let f2 = read_u32_le(&evs, 0);
     let d2 = read_u64_le(&evs, 4);
     if (f2 & EPOLLIN) == 0 || (f2 & EPOLLOUT) != 0 || d2 != 0x2222 { return 20; }
+
+    // 2b. epoll_ctl_mod with events == 0 keeps fd registered (wait == 0, later DEL/MOD succeeds).
+    let ev_none = make_event(0, 0x2223);
+    if linux::epoll_ctl_mod(ep, EPOLL_CTL_MOD, srv, Some(&ev_none)) != 0 { return 64; }
+    let n2b = linux::epoll_wait(ep, &mut evs, 4, 30);
+    if n2b != 0 { return 65; }
 
     // 3. epoll_ctl_mod switches level-triggered -> edge-triggered (EPOLLET) -> level-triggered.
     let ev_et = make_event(EPOLLIN | EPOLLET, 0x3333);
@@ -191,12 +202,23 @@ fn check_epoll_and_fcntl() -> u8 {
     if (f12 & EPOLLHUP) != 0 || (f12 & EPOLLERR) != 0 { return 43; }
     if read_u64_le(&evs, 4) != 0x7777 { return 44; }
 
-    // Server reads clean EOF, then sends reply that peer reads.
+    // Server reads clean EOF, then sends reply that peer reads in a loop.
     if linux::read(srv, &mut drain) != 0 { return 45; }
     if linux::write(srv, b"reply") != 5 { return 46; }
     let mut reply = [0u8; 8];
-    let rrep = linux::read(cli, &mut reply);
-    if rrep != 5 || reply[0] != b'r' || reply[4] != b'y' { return 47; }
+    let mut rgot: usize = 0;
+    while rgot < 5 {
+        let mut chunk = [0u8; 8];
+        let r = linux::read(cli, &mut chunk);
+        if r <= 0 { return 47; }
+        let mut ci: usize = 0;
+        while ci < (r as usize) && rgot < 8 {
+            reply[rgot] = chunk[ci];
+            rgot += 1;
+            ci += 1;
+        }
+    }
+    if rgot != 5 || reply[0] != b'r' || reply[4] != b'y' { return 47; }
     if linux::epoll_ctl_del(ep, EPOLL_CTL_DEL, srv) != 0 { return 48; }
 
     // 6. fcntl_setfl + fcntl_getfl return Linux bits (no Darwin O_NONBLOCK=0x4 / O_APPEND=0x8 leaks)
@@ -229,12 +251,16 @@ fn check_epoll_and_fcntl() -> u8 {
     let fl_async = linux::fcntl_getfl(pr, F_GETFL);
     if fl_async < 0 || ((fl_async as u32) & 0x2000) != 0 { return 71; }
 
-    // ioctl_fionbio re-enables O_NONBLOCK cleanly.
+    // ioctl_fionbio re-enables and disables O_NONBLOCK cleanly.
     let on = [1u8, 0, 0, 0];
     if linux::ioctl_fionbio(pr, FIONBIO, Some(&on)) != 0 { return 60; }
     let fl3 = linux::fcntl_getfl(pr, F_GETFL);
     if fl3 < 0 || ((fl3 as u32) & O_NONBLOCK) == 0 { return 61; }
     if linux::read(pr, &mut nb_buf) != EAGAIN { return 62; }
+    let off = [0u8, 0, 0, 0];
+    if linux::ioctl_fionbio(pr, FIONBIO, Some(&off)) != 0 { return 66; }
+    let fl4 = linux::fcntl_getfl(pr, F_GETFL);
+    if fl4 < 0 || ((fl4 as u32) & O_NONBLOCK) != 0 { return 67; }
 
     unsafe {
         linux::close(srv);
