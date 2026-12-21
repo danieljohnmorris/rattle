@@ -546,7 +546,7 @@ impl<'a> Arguments<'a> {
             && (matches!(self.target, Target::X86_64Linux) || matches!(self.step, Step::Link))
         {
             return Err(String::from(
-                "error: multiple `--image` flags are only supported on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+                "error: multiple `--image` flags are only supported by `build`, `arm64-link` and `verdict` on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
             ));
         }
         if !self.axioms.is_empty()

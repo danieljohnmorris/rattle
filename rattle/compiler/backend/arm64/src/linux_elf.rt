@@ -293,9 +293,11 @@ fn resolve_needed_and_runpath(
                     let base = path.get(slash.wrapping_add(1)..).unwrap_or("");
                     if !base.is_empty() {
                         push_unique(&mut needed, base);
-                        let safe_dir = !contains_byte(dir, b':');
-                        let is_origin_dir =
-                            dir == "$ORIGIN" || dir.get(0..8) == Some("$ORIGIN/");
+                        let safe_dir = !contains_byte(dir, b':') && !contains_byte(dir, 0);
+                        let is_origin_dir = dir == "$ORIGIN"
+                            || dir.get(0..8) == Some("$ORIGIN/")
+                            || dir == "${ORIGIN}"
+                            || dir.get(0..10) == Some("${ORIGIN}/");
                         let is_abs_dir = *dir.as_bytes().get(0).unwrap_or(&0) == b'/';
                         if safe_dir && is_origin_dir {
                             push_unique(&mut runpath_dirs, dir);

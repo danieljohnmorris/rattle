@@ -122,13 +122,28 @@ pub(crate) fn extract_crossing(id: ItemId, st: &Static<'_>) -> Option<Crossing> 
     None
 }
 
+const DARWIN_LIBSYSTEM: &str = "/usr/lib/libSystem.B.dylib";
+
+#[partial]
+fn has_nul_byte(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if *bytes.get(i).unwrap_or(&0) == 0 {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
 #[partial]
 pub(crate) fn dedup_non_empty<'a>(items: &[&'a str]) -> Vec<&'a str> {
     let mut out: Vec<&'a str> = Vec::new();
     let mut i: usize = 0;
     while i < items.len() {
         if let Some(&item) = items.get(i) {
-            if !item.is_empty() {
+            if !item.is_empty() && !has_nul_byte(item) {
                 let mut seen = false;
                 let mut j: usize = 0;
                 while j < out.len() {
@@ -148,6 +163,26 @@ pub(crate) fn dedup_non_empty<'a>(items: &[&'a str]) -> Vec<&'a str> {
         i = i.wrapping_add(1);
     }
     out
+}
+
+/// Separate `/usr/lib/libSystem.B.dylib` (already emitted at Mach-O ordinal 1) from additional
+/// foreign dylibs so macOS 15+ `dyld` never rejects a duplicate `LC_LOAD_DYLIB` entry.
+#[partial]
+pub(crate) fn split_darwin_dylibs<'a>(dedup: &[&'a str]) -> (bool, Vec<&'a str>) {
+    let mut has_libsystem = false;
+    let mut extra: Vec<&'a str> = Vec::new();
+    let mut i: usize = 0;
+    while i < dedup.len() {
+        if let Some(&item) = dedup.get(i) {
+            if item == DARWIN_LIBSYSTEM {
+                has_libsystem = true;
+            } else {
+                extra.push(item);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    (has_libsystem, extra)
 }
 
 /// Compile a full program's MIR [`Unit`]s into a self-signed native Apple Silicon ARM64 Mach-O binary.
@@ -285,6 +320,7 @@ fn emit_program(
     let linux_libc = linux_elf::detect_libc(dynamic_linker);
     let is_bionic = matches!(linux_libc, linux_elf::LinuxLibc::Bionic);
     let dedup_dylibs = dedup_non_empty(foreign_dylibs);
+    let (darwin_has_libsystem, darwin_extra_dylibs) = split_darwin_dylibs(&dedup_dylibs);
     // 1. Index all MIR declarations, functions, statics, thread-locals, and foreign crossings
     let mut item_map = ItemMap::new(limits);
     let mut funcs: HashMap<u64, &PackedFunction> = HashMap::new();
@@ -623,21 +659,27 @@ fn emit_program(
                     slot
                 } else {
                     let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                        || !dedup_dylibs.is_empty();
+                        || !darwin_extra_dylibs.is_empty();
                     let ordinal: u8 = if needs_dylib {
-                        if dedup_dylibs.is_empty() {
+                        if darwin_extra_dylibs.is_empty() && !darwin_has_libsystem {
                             return Err(format!(
                                 "error: foreign function `{}` requires `--image <dylib>`",
                                 crossing.name().as_str()
                             ));
                         }
-                        uses_foreign_dylib = true;
-                        if dedup_dylibs.len() > 1 {
-                            // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) resolves foreign symbols across
-                            // every loaded `--image` dylib while keeping libSystem at ordinal 1.
-                            0xFE
+                        if darwin_extra_dylibs.is_empty() {
+                            // Only `/usr/lib/libSystem.B.dylib` was specified via `--image`.
+                            1
                         } else {
-                            2
+                            uses_foreign_dylib = true;
+                            if darwin_extra_dylibs.len() > 1 || darwin_has_libsystem {
+                                // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) resolves foreign symbols across
+                                // every loaded `--image` dylib (and libSystem when also requested).
+                                // Note: libSystem precedes user dylibs in flat-namespace search order.
+                                0xFE
+                            } else {
+                                2
+                            }
                         }
                     } else {
                         1
@@ -757,7 +799,7 @@ fn emit_program(
     let mut linux_dyn_plan: Option<linux_elf::DynamicPlan> = None;
     let layout = if is_linux {
         if linux_dynamic {
-            let active_linux_libs: &[&str] = if uses_foreign_dylib || !dedup_dylibs.is_empty() {
+            let active_linux_libs: &[&str] = if !dedup_dylibs.is_empty() {
                 dedup_dylibs.as_slice()
             } else {
                 &[]
@@ -968,7 +1010,7 @@ fn emit_program(
     }
 
     let active_dylibs: &[&str] = if uses_foreign_dylib {
-        dedup_dylibs.as_slice()
+        darwin_extra_dylibs.as_slice()
     } else {
         &[]
     };

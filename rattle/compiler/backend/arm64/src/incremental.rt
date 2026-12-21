@@ -23,7 +23,10 @@ use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
 use crate::runtime::{self, rt_key};
-use crate::{Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le};
+use crate::{
+    Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le,
+    split_darwin_dylibs,
+};
 use base::ItemId;
 use codegen::Unit;
 use foreign::{Crossing, Role};
@@ -1281,6 +1284,7 @@ impl Arm64Incremental {
             linux_elf::LinuxLibc::Bionic
         );
         let dedup_dylibs = dedup_non_empty(foreign_dylibs);
+        let (darwin_has_libsystem, darwin_extra_dylibs) = split_darwin_dylibs(&dedup_dylibs);
         let short_branches = self.short_branches;
 
         let main_id = ItemId::root(main_crate).child("main");
@@ -1754,19 +1758,23 @@ impl Arm64Incremental {
                             slot
                         } else {
                             let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                                || !dedup_dylibs.is_empty();
+                                || !darwin_extra_dylibs.is_empty();
                             let ordinal: u8 = if needs_dylib {
-                                if dedup_dylibs.is_empty() {
+                                if darwin_extra_dylibs.is_empty() && !darwin_has_libsystem {
                                     return Err(format!(
                                         "error: foreign function `{}` requires `--image <dylib>`",
                                         crossing.name().as_str()
                                     ));
                                 }
-                                uses_foreign_dylib = true;
-                                if dedup_dylibs.len() > 1 {
-                                    0xFE
+                                if darwin_extra_dylibs.is_empty() {
+                                    1
                                 } else {
-                                    2
+                                    uses_foreign_dylib = true;
+                                    if darwin_extra_dylibs.len() > 1 || darwin_has_libsystem {
+                                        0xFE
+                                    } else {
+                                        2
+                                    }
                                 }
                             } else {
                                 1
@@ -1931,7 +1939,7 @@ impl Arm64Incremental {
         let mut linux_dyn_plan: Option<linux_elf::DynamicPlan> = None;
         let layout = if is_linux {
             if linux_dynamic {
-                let active_linux_libs: &[&str] = if uses_foreign_dylib || !dedup_dylibs.is_empty() {
+                let active_linux_libs: &[&str] = if !dedup_dylibs.is_empty() {
                     dedup_dylibs.as_slice()
                 } else {
                     &[]
@@ -2207,7 +2215,7 @@ impl Arm64Incremental {
         }
 
         let active_dylibs: &[&str] = if uses_foreign_dylib {
-            dedup_dylibs.as_slice()
+            darwin_extra_dylibs.as_slice()
         } else {
             &[]
         };

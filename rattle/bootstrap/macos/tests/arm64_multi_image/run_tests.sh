@@ -78,13 +78,23 @@ cc -shared -fPIC -O2 -Wall -Wextra \
   "${STD_ARGS[@]}" \
   "multi_image=$SCRIPT_DIR/src/main.rt,core,os,std"
 
-for bin in "$TMP_DIR/macos/multi_macos" "$TMP_DIR/macos/multi_macos_o3"; do
+"$RATTLE" build --unproved --target arm64-macos --crate-name multi_image \
+  --image "/usr/lib/libSystem.B.dylib" \
+  --image "@executable_path/libalpha.dylib" \
+  --image "@executable_path/libbeta.dylib" \
+  --output "$TMP_DIR/macos/multi_macos_with_libsystem" --threads 8 \
+  "${STD_ARGS[@]}" \
+  "multi_image=$SCRIPT_DIR/src/main.rt,core,os,std"
+
+for bin in "$TMP_DIR/macos/multi_macos" "$TMP_DIR/macos/multi_macos_o3" "$TMP_DIR/macos/multi_macos_with_libsystem"; do
   codesign -v -v "$bin" >/dev/null 2>&1
   otool -L "$bin" | grep -q "@executable_path/libalpha.dylib"
   otool -L "$bin" | grep -q "@executable_path/libbeta.dylib"
+  LIBSYS_COUNT="$(otool -L "$bin" | grep -c "/usr/lib/libSystem.B.dylib")"
+  test "$LIBSYS_COUNT" -eq 1
   OUT="$("$bin")"
   test "$OUT" = "$EXPECTED"
-  echo "  [PASS] $(basename "$bin"): $OUT"
+  echo "  [PASS] $(basename "$bin"): $OUT (libSystem entries=$LIBSYS_COUNT)"
 done
 
 echo "=== 3. aarch64-linux 2-.so FFI test (baseline, -O3, DT_RUNPATH hardening, LSE=0) ==="
