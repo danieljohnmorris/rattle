@@ -50,5 +50,5 @@ pub use prover::{Logic, Prover, is_for_tests};
 pub use select::Selection;
 pub use source::Crate;
 pub use theorem::Theorem;
-pub use verdict::Verdict;
+pub use verdict::{LibraryVerdict, Verdict};
 pub use verdict::assuming::{ConditionalVerdict, Import};

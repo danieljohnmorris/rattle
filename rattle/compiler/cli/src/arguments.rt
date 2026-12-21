@@ -555,16 +555,45 @@ impl<'a> Arguments<'a> {
                     "error: `--crate-type cdylib|staticlib` takes neither `--incremental` nor `--watch`",
                 ));
             }
+            if self.writes_mir {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` cannot be combined with `--mir`",
+                ));
+            }
+            if matches!(self.step, Step::Verdict) && self.image.is_some() {
+                return Err(String::from(
+                    "error: `verdict --crate-type cdylib|staticlib` does not support `--image`",
+                ));
+            }
             if matches!(self.target, Target::X86_64Linux) {
                 return Err(String::from(
                     "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
                 ));
             }
+            if matches!(self.crate_type, CrateType::Staticlib) {
+                if !matches!(self.target, Target::Arm64Linux) {
+                    return Err(String::from(
+                        "error: `--crate-type staticlib` is currently supported on `--target aarch64-linux` (use `--crate-type cdylib` for `arm64-macos` `.dylib`)",
+                    ));
+                }
+                if self.dynamic_linker.is_some() {
+                    return Err(String::from(
+                        "error: `--dynamic-linker` cannot be combined with `--crate-type staticlib`",
+                    ));
+                }
+            }
         }
-        if self.soname.is_some() && !matches!(self.crate_type, CrateType::Cdylib) {
-            return Err(String::from(
-                "error: `--soname` requires `--crate-type cdylib`",
-            ));
+        if let Some(soname) = self.soname {
+            if !matches!(self.crate_type, CrateType::Cdylib) {
+                return Err(String::from(
+                    "error: `--soname` requires `--crate-type cdylib`",
+                ));
+            }
+            if soname.is_empty() {
+                return Err(String::from(
+                    "error: `--soname` requires a non-empty name",
+                ));
+            }
         }
         Ok(())
     }

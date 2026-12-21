@@ -938,10 +938,12 @@ fn emit_program(
     // 5. Compute section-relative offsets
     let mut data_rel: Vec<u64> = Vec::with_capacity(data_items.len());
     let mut data_size: u64 = 0;
+    let mut data_align: u64 = 16;
     let mut total_relocs: u64 = 0;
     i = 0;
     while i < data_items.len() {
         if let Some((_, enc)) = data_items.get(i) {
+            data_align = data_align.max(enc.align);
             data_size = align_up(data_size, enc.align);
             data_rel.push(data_size);
             data_size = data_size.wrapping_add(enc.bytes.len() as u64);
@@ -962,9 +964,11 @@ fn emit_program(
 
     let mut rodata_rel: Vec<u64> = Vec::with_capacity(rodata_items.len());
     let mut rodata_size: u64 = 0;
+    let mut rodata_align: u64 = 16;
     i = 0;
     while i < rodata_items.len() {
         if let Some((_, enc)) = rodata_items.get(i) {
+            rodata_align = rodata_align.max(enc.align);
             rodata_size = align_up(rodata_size, enc.align);
             rodata_rel.push(rodata_size);
             rodata_size = rodata_size.wrapping_add(enc.bytes.len() as u64);
@@ -1003,9 +1007,11 @@ fn emit_program(
 
     let mut bss_rel: Vec<u64> = Vec::with_capacity(bss_items.len());
     let mut bss_size: u64 = 0;
+    let mut bss_align: u64 = 16;
     i = 0;
     while i < bss_items.len() {
         if let Some(&(_, sz, al)) = bss_items.get(i) {
+            bss_align = bss_align.max(al);
             bss_size = align_up(bss_size, al);
             bss_rel.push(bss_size);
             bss_size = bss_size.wrapping_add(sz);
@@ -1013,11 +1019,19 @@ fn emit_program(
         i = i.wrapping_add(1);
     }
 
+    if is_library && !local_items.is_empty() {
+        return Err(String::from(
+            "error: `#[thread_local]` statics (including the `std`/`heap` allocator) are not yet supported in `--crate-type cdylib|staticlib` libraries because foreign caller threads do not initialize per-thread Rattle TLS",
+        ));
+    }
+
     let mut locals_rel: Vec<u64> = Vec::with_capacity(local_items.len());
     let mut locals_size: u64 = 0;
+    let mut locals_align: u64 = 16;
     i = 0;
     while i < local_items.len() {
         if let Some(&(_, sz, al)) = local_items.get(i) {
+            locals_align = locals_align.max(al);
             locals_size = align_up(locals_size, al);
             locals_rel.push(locals_size);
             locals_size = locals_size.wrapping_add(sz);
@@ -1027,8 +1041,9 @@ fn emit_program(
 
     // ---- Path A: Linux `ET_REL` Static Archive (`.a`)
     if relocatable {
-        let locals_in_bss_start = align_up(bss_size, 16);
+        let locals_in_bss_start = align_up(bss_size, locals_align);
         let total_bss_size = locals_in_bss_start.wrapping_add(locals_size);
+        let total_bss_align = bss_align.max(locals_align);
 
         let mut sec_map: HashMap<ItemKey, (u32, u64)> = HashMap::new();
         i = 0;
@@ -1230,11 +1245,28 @@ fn emit_program(
             i = i.wrapping_add(1);
         }
 
+        // Reject duplicate symbol name between exported C entrypoints and external C imports in ET_REL.
+        i = 0;
+        while i < linux_imports.len() {
+            if let Some(imp_name) = linux_imports.get(i) {
+                if seen_export_names.contains_key(imp_name) {
+                    return Err(format!(
+                        "error: staticlib cannot both export and import C symbol `{}`",
+                        imp_name.as_str()
+                    ));
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+
         let obj_bytes = linux_ar::emit_relocatable_object(
             &text_bytes,
             &rodata_bytes,
+            rodata_align,
             &data_bytes,
+            data_align,
             total_bss_size,
+            total_bss_align,
             &exports,
             &linux_imports,
             &text_relas,

@@ -21,7 +21,7 @@ use cli::{disk, messages, mir_file};
 use codegen::BuildError;
 use object::Rope;
 use pool::Pool;
-use prover::Verdict;
+use prover::{LibraryVerdict, Verdict};
 use runtime::RuntimeConfig;
 use std::fs::File;
 use std::io;
@@ -51,14 +51,7 @@ pub fn write_executable(
             limits: verdict.limits(),
             runtime: config,
         };
-        let mut crossings = Vec::new();
-        for export in verdict.exports() {
-            crossings.push(export);
-        }
-        let image = arm64_image_with_crossings(os, arguments, program, &crossings, None, pool)?;
-        if matches!(arguments.crate_type, CrateType::Staticlib) {
-            return disk::write(arguments.output, &image);
-        }
+        let image = arm64_image(os, arguments, program, None, pool)?;
         return disk::write_executable_bytes(arguments.output, &image);
     }
     let bytes = executable(arguments, verdict, config, pool)?;
@@ -71,6 +64,45 @@ pub fn write_executable(
         &error,
     ));
     disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+#[never_panics]
+#[unconfined]
+pub fn write_library(
+    arguments: &Arguments<'_>,
+    verdict: &LibraryVerdict,
+    ids: Ids,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<(), String> {
+    let os = match arguments.target {
+        Target::Arm64Macos => arm64_macos::Arm64Os::Macos,
+        Target::Arm64Linux => arm64_macos::Arm64Os::Linux,
+        Target::X86_64Linux => {
+            return Err(String::from(
+                "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
+            ));
+        }
+    };
+    ids.with_own()?;
+    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let program = Program {
+        crates: verdict.crates(),
+        hints: &hints,
+        assembly: &[],
+        main: verdict.main(),
+        limits: verdict.limits(),
+        runtime: config,
+    };
+    let mut crossings = Vec::new();
+    for export in verdict.exports() {
+        crossings.push(export);
+    }
+    let image = arm64_image_with_crossings(os, arguments, program, &crossings, None, pool)?;
+    if matches!(arguments.crate_type, CrateType::Staticlib) {
+        return disk::write(arguments.output, &image);
+    }
+    disk::write_executable_bytes(arguments.output, &image)
 }
 
 /// Both builds and verdicts lower the same MIR for ARM64, on macOS and Linux. The verdict
@@ -98,14 +130,24 @@ pub fn arm64_image_with_crossings(
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
     let is_bin = matches!(arguments.crate_type, CrateType::Bin);
-    let optimized = if is_bin && matches!(arguments.level(), cli::arguments::Level::O3) {
-        let settings = config::of(arguments).keeping_atomics();
-        match worded(arguments, backend::optimized_mir(program, settings, pool)) {
-            Ok(changed) => changed,
-            Err(message) if arguments.refuses_fallback => return Err(message),
-            Err(message) => {
-                disk::note(&format!("note: using original MIR after O3 failed: {message}"))?;
-                None
+    let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
+        if !is_bin {
+            if arguments.refuses_fallback {
+                return Err(String::from(
+                    "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",
+                ));
+            }
+            disk::note("note: skipping -O3 MIR passes for `--crate-type cdylib|staticlib`")?;
+            None
+        } else {
+            let settings = config::of(arguments).keeping_atomics();
+            match worded(arguments, backend::optimized_mir(program, settings, pool)) {
+                Ok(changed) => changed,
+                Err(message) if arguments.refuses_fallback => return Err(message),
+                Err(message) => {
+                    disk::note(&format!("note: using original MIR after O3 failed: {message}"))?;
+                    None
+                }
             }
         }
     } else {
