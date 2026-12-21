@@ -23,7 +23,11 @@ def run(script, *args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
-    jobs = parser.parse_args().jobs
+    parser.add_argument(
+        "--facade-from-source", action="store_true",
+        help="build libantt_facade.dylib from antt/ with Cargo in stage 1, instead of copying build/'s")
+    args = parser.parse_args()
+    jobs = args.jobs
     if jobs <= 0 or platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Use a positive job count and a native Apple Silicon shell.")
     compiler = BUILD / "rattle"
@@ -34,12 +38,14 @@ def main():
         sys.exit("Build antt first: cargo build --release --manifest-path antt/Cargo.toml")
     run("generate_mounts.py")
     run("generate_sources.py")
+    # The installed compiler still runs with build/'s library; the stages it builds use the new one.
+    dylib_source = None if args.facade_from_source else library
     with TemporaryDirectory(dir=BUILD, prefix="bootstrap-") as tmp:
         for stage in (1, 2, 3):
             print(f"Building stage {stage} with {compiler}", flush=True)
             prev = compiler
-            compiler, _ = build_rattle.build_rattle_stage(
-                prev, Path(tmp) / str(stage), jobs=jobs, dylib_source=library)
+            compiler, dylib_source = build_rattle.build_rattle_stage(
+                prev, Path(tmp) / str(stage), jobs=jobs, dylib_source=dylib_source)
             sp.run(["codesign", "--verify", compiler], check=True)
             run("check_native.py", compiler)
         if not filecmp.cmp(prev, compiler, shallow=False):
@@ -47,6 +53,8 @@ def main():
         print("Self-hosted builds match", build_rattle.sha256_file(compiler), flush=True)
         prepare_std.prepare(compiler, BUILD / "arm64-library")
         os.replace(compiler, BUILD / "rattle")
+        if args.facade_from_source:
+            os.replace(dylib_source, library)
     print(BUILD / "rattle")
 
 

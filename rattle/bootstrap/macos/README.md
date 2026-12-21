@@ -40,7 +40,7 @@ python3 -B rattle/bootstrap/macos/check_native.py build/rattle
 python3 -B rattle/bootstrap/macos/rebuild_local.py -j 8
 ```
 
-`rebuild_local.py` starts from the `rattle` and `libantt_facade.dylib` in `build/`, and needs `antt` (`cargo build --release --manifest-path antt/Cargo.toml`). `prepare_std.py` caches the compiled standard library crates in `build/arm64-library/`, keyed by the compiler and the library sources.
+`rebuild_local.py` starts from the `rattle` and `libantt_facade.dylib` in `build/`, and needs `antt` (`cargo build --release --manifest-path antt/Cargo.toml`). With `--facade-from-source`, it also builds `libantt_facade.dylib` from `antt/` with Cargo, as CI does, and installs it with the new compiler. `prepare_std.py` caches the compiled standard library crates in `build/arm64-library/`, keyed by the compiler and the library sources.
 
 ## Self-Hosted Fixed-Point Verification
 
