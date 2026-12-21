@@ -42,30 +42,23 @@ pub extern "C" fn rattle_auth_policy_eval(
     primary_required: u8,
     now: u64,
 ) -> u8
-    requires valid {
-        (boot_matches ≤ 1)
-        × (primary_required ≤ 1)
-        × (biometric_failures ≤ 1000)
-        × (last_primary ≤ 1000000000000)
-        × (now ≤ 1000000000000)
-    }
     ensures closed { result ≤ 4 }
     ensures reboot_denies { (boot_matches ≡ 0) → (result ≡ 1) }
-    ensures policy_denies { ((boot_matches ≡ 1) × (primary_required ≡ 1)) → (result ≡ 2) }
+    ensures policy_denies { ((0 < boot_matches) × (0 < primary_required)) → (result ≡ 2) }
     ensures failures_deny {
-        ((boot_matches ≡ 1) × (primary_required ≡ 0) × (5 ≤ biometric_failures)) → (result ≡ 3)
+        ((0 < boot_matches) × (primary_required ≡ 0) × (5 ≤ biometric_failures)) → (result ≡ 3)
     }
     ensures clock_rollback_denies {
-        ((boot_matches ≡ 1) × (primary_required ≡ 0) × (biometric_failures < 5) × (now < last_primary))
+        ((0 < boot_matches) × (primary_required ≡ 0) × (biometric_failures < 5) × (now < last_primary))
             → (result ≡ 4)
     }
     ensures timeout_denies {
-        ((boot_matches ≡ 1) × (primary_required ≡ 0) × (biometric_failures < 5) × (last_primary + 259200 ≤ now))
+        ((0 < boot_matches) × (primary_required ≡ 0) × (biometric_failures < 5) × (last_primary + 259200 ≤ now))
             → (result ≡ 4)
     }
     ensures allowed_iff_all_hold {
         (result ≡ 0) ↔ (
-            (boot_matches ≡ 1)
+            (0 < boot_matches)
             × (primary_required ≡ 0)
             × (biometric_failures < 5)
             × (0 < last_primary)
@@ -76,7 +69,7 @@ pub extern "C" fn rattle_auth_policy_eval(
 {
     if boot_matches == 0 {
         REASON_REBOOT
-    } else if primary_required == 1 {
+    } else if primary_required != 0 {
         REASON_POLICY
     } else if !(biometric_failures < MAX_BIOMETRIC_FAILURES) {
         REASON_FAILURES
@@ -89,28 +82,26 @@ pub extern "C" fn rattle_auth_policy_eval(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_auth_policy_on_failure(s: PolicyState) -> PolicyState
-    requires valid {
-        (s.boot_matches ≤ 1)
-        × (s.primary_required ≤ 1)
-        × (s.biometric_failures ≤ 1000)
-        × (s.last_primary ≤ 1000000000000)
-    }
     ensures closed {
         (result.boot_matches ≤ 1)
         × (result.primary_required ≤ 1)
         × (result.biometric_failures ≤ 1000)
         × (result.last_primary ≡ s.last_primary)
     }
-    ensures monotonic_lock { (s.primary_required ≡ 1) → (result.primary_required ≡ 1) }
+    ensures monotonic_lock { (0 < s.primary_required) → (result.primary_required ≡ 1) }
     ensures fifth_failure_locks { (4 ≤ s.biometric_failures) → (result.primary_required ≡ 1) }
     ensures counts_up { (s.biometric_failures < 1000) → (result.biometric_failures ≡ s.biometric_failures + 1) }
-    ensures below_five_keeps_req { (s.biometric_failures < 4) → (result.primary_required ≡ s.primary_required) }
+    ensures below_five_keeps_req {
+        ((s.biometric_failures < 4) × (s.primary_required ≤ 1)) → (result.primary_required ≡ s.primary_required)
+    }
 {
     let PolicyState { boot_matches, last_primary, biometric_failures, primary_required } = s;
+    let norm_boot = if boot_matches == 0 { 0 } else { 1 };
+    let norm_req = if primary_required == 0 { 0 } else { 1 };
     let next_f = if biometric_failures < 1000 { biometric_failures + 1 } else { 1000 };
-    let next_req = if !(next_f < MAX_BIOMETRIC_FAILURES) { 1 } else { primary_required };
+    let next_req = if !(next_f < MAX_BIOMETRIC_FAILURES) { 1 } else { norm_req };
     PolicyState {
-        boot_matches,
+        boot_matches: norm_boot,
         last_primary,
         biometric_failures: next_f,
         primary_required: next_req,
@@ -119,44 +110,40 @@ pub extern "C" fn rattle_auth_policy_on_failure(s: PolicyState) -> PolicyState
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_auth_policy_on_enroll_change(s: PolicyState, now: u64) -> PolicyState
-    requires valid {
-        (s.boot_matches ≤ 1)
-        × (s.primary_required ≤ 1)
-        × (s.biometric_failures ≤ 1000)
-        × (s.last_primary ≤ 1000000000000)
-        × (now ≤ 1000000000000)
-    }
     ensures closed {
         (result.boot_matches ≤ 1)
         × (result.primary_required ≤ 1)
         × (result.biometric_failures ≤ 1000)
         × (result.last_primary ≡ s.last_primary)
     }
-    ensures never_weakens_lock { (s.primary_required ≡ 1) → (result.primary_required ≡ 1) }
+    ensures never_weakens_lock { (0 < s.primary_required) → (result.primary_required ≡ 1) }
     ensures outside_grace_locks {
         ((s.last_primary + 180 < now) ⊎ (now < s.last_primary) ⊎ (0 < s.biometric_failures))
             → (result.primary_required ≡ 1)
     }
     ensures inside_grace_preserves {
-        ((s.boot_matches ≡ 1) × (s.primary_required ≡ 0) × (s.biometric_failures ≡ 0)
+        ((0 < s.boot_matches) × (s.primary_required ≡ 0) × (s.biometric_failures ≡ 0)
          × (0 < s.last_primary) × (s.last_primary ≤ now) × (now ≤ s.last_primary + 180))
             → (result.primary_required ≡ 0)
     }
 {
     let PolicyState { boot_matches, last_primary, biometric_failures, primary_required } = s;
-    let elig = rattle_auth_policy_eval(boot_matches, last_primary, biometric_failures, primary_required, now);
+    let norm_boot = if boot_matches == 0 { 0 } else { 1 };
+    let norm_req = if primary_required == 0 { 0 } else { 1 };
+    let norm_f = if biometric_failures < 1000 { biometric_failures } else { 1000 };
+    let elig = rattle_auth_policy_eval(norm_boot, last_primary, norm_f, norm_req, now);
     if elig == REASON_ALLOWED
-        && biometric_failures == 0
+        && norm_f == 0
         && last_primary > 0
         && now >= last_primary
         && now - last_primary <= ENROLL_GRACE_SECONDS
     {
-        PolicyState { boot_matches, last_primary, biometric_failures, primary_required }
+        PolicyState { boot_matches: norm_boot, last_primary, biometric_failures: norm_f, primary_required: norm_req }
     } else {
         PolicyState {
-            boot_matches,
+            boot_matches: norm_boot,
             last_primary,
-            biometric_failures,
+            biometric_failures: norm_f,
             primary_required: 1,
         }
     }
@@ -164,12 +151,6 @@ pub extern "C" fn rattle_auth_policy_on_enroll_change(s: PolicyState, now: u64) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_auth_policy_on_security_change(s: PolicyState) -> PolicyState
-    requires valid {
-        (s.boot_matches ≤ 1)
-        × (s.primary_required ≤ 1)
-        × (s.biometric_failures ≤ 1000)
-        × (s.last_primary ≤ 1000000000000)
-    }
     ensures always_locks { result.primary_required ≡ 1 }
 {
     let PolicyState { boot_matches, last_primary, biometric_failures, primary_required: _ } = s;

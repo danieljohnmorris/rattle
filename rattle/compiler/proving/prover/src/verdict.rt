@@ -102,20 +102,28 @@ impl LibraryVerdict {
 }
 
 #[never_panics]
-fn collect_exports(theorems: &[Theorem]) -> Vec<Crossing> {
+fn collect_exports(theorems: &[Theorem]) -> Result<Vec<Crossing>, Vec<Error>> {
     let mut exports = Vec::new();
+    let mut errors = Vec::new();
     for theorem in theorems {
         for it in theorem.foreign.as_slice() {
-            if let (Some((_, bytes)), _) = it.item()
+            if let (Some((_, bytes)), text) = it.item()
                 && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
                 && matches!(crossing.role(), Role::Entry)
                 && crossing.symbol().is_some()
             {
-                exports.push(crossing);
+                if text.as_str() == crate::theorem::foreign::ENTRY_HAS_REQUIRES {
+                    errors.push(Error::NoAxiom(it.name().clone(), text.clone()));
+                } else {
+                    exports.push(crossing);
+                }
             }
         }
     }
-    exports
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(exports)
 }
 
 impl Prover {
@@ -219,6 +227,8 @@ impl Prover {
             return Err(asm_errors);
         }
 
+        let exports = collect_exports(&theorems)?;
+
         let stacked = stack(&theorems)?;
         let added = find_added(&stacked).map_err(|error| vec![error])?;
         let mut project = self.project();
@@ -254,7 +264,6 @@ impl Prover {
             }
         };
 
-        let exports = collect_exports(&theorems);
         Ok(LibraryVerdict {
             crates: mir_of(layers),
             main: main_of(main_crate),

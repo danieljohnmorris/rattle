@@ -46,6 +46,9 @@ const HAS_AN_UNSAFE_CELL: &str =
 const HAS_TERMS: &str =
     "an import around it gives terms, which its axiom wouldn't show; move one of them to another module";
 
+pub const ENTRY_HAS_REQUIRES: &str =
+    "it has a `requires` clause, which C callers do not check";
+
 const ABOUT_CLAUSES: &str =
     "// A clause can assume more than it reads. See \"With foreign code\" in docs/THREAT_MODEL.md.\n";
 
@@ -113,7 +116,15 @@ fn find_all(
                 (Err(reason), _, Some(linkage), _)
                     if !signature.is_foreign() && signature.is_extern_c() =>
                 {
-                    (Some(linkage), Name::new(reason))
+                    let note = match plan.callee(item.id()) {
+                        Some(callee)
+                            if callee.summary.has_requires || callee.summary.has_starred_requires =>
+                        {
+                            ENTRY_HAS_REQUIRES
+                        }
+                        _ => reason,
+                    };
+                    (Some(linkage), Name::new(note))
                 }
                 (Err(reason), _, _, _) => (None, Name::new(reason)),
                 (_, Some(reason), _, _) => (None, Name::from_string(reason)),

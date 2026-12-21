@@ -47,7 +47,32 @@ pub fn write_executable(
         Target::X86_64Linux => None,
     };
     if let Some(os) = arm64_os {
-        let image = proved::arm64_image(os, arguments, program, &arguments.images, pool)?;
+        let image = match proved::arm64_image(os, arguments, program, &arguments.images, pool) {
+            Ok(image) => image,
+            Err(message) => {
+                if let Some(id_str) = message.strip_prefix("arm64: missing MIR function id=") {
+                    for b in bodies {
+                        for linked in b.linked() {
+                            if format!("{}", linked.id.to_bits()) == id_str {
+                                if !matches!(arguments.crate_type, CrateType::Bin)
+                                    && linked.name.as_str().starts_with("global::")
+                                {
+                                    return Err(format!(
+                                        "error: `{}` is not defined in this library (the `std`/`heap` global allocator uses per-thread Rattle TLS, which is not yet supported in `--crate-type cdylib|staticlib`)",
+                                        linked.name.as_str()
+                                    ));
+                                }
+                                return Err(format!(
+                                    "error: {}",
+                                    messages::undefined(linked.name.as_str())
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Err(message);
+            }
+        };
         if matches!(arguments.crate_type, CrateType::Staticlib) {
             return disk::write(arguments.output, &image);
         }

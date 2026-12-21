@@ -78,7 +78,7 @@ use crate::linux_elf::ExportedSymbol;
 use crate::linux_runtime::linux_base_imports;
 use crate::macho::LayoutOffsets;
 use crate::runtime::rt_key;
-use base::ItemId;
+use base::{ItemId, Name};
 use codegen::Unit;
 pub use foreign::Crossing;
 use foreign::Role;
@@ -442,6 +442,7 @@ fn emit_program(
     // 1. Index all MIR declarations, functions, statics, thread-locals, and foreign crossings
     let mut item_map = ItemMap::new(limits);
     let mut funcs: HashMap<u64, &PackedFunction> = HashMap::new();
+    let mut decl_names: HashMap<u64, &Name> = HashMap::new();
     let mut statics: HashMap<u64, &PackedDeclaration> = HashMap::new();
     let mut locals: HashMap<u64, &PackedDeclaration> = HashMap::new();
     let mut owned_crossings: Vec<(u64, Crossing)> = Vec::new();
@@ -456,6 +457,7 @@ fn emit_program(
         for d in unit.declarations() {
             let decl = d.item().get();
             item_map.insert(d.id(), &decl);
+            decl_names.insert(d.id().to_bits(), d.name());
             if let Declaration::Static(st) = &decl {
                 if let Some(crossing) = extract_crossing(d.id(), st) {
                     if matches!(crossing.role(), Role::Import | Role::ShimImport) {
@@ -464,13 +466,21 @@ fn emit_program(
                         if foreign_adapter_ids.insert(adapter_bits) {
                             owned_crossings.push((adapter_bits, crossing));
                         }
-                    } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
-                        record_export(
-                            crossing,
-                            &mut export_crossings,
-                            &mut seen_export_funcs,
-                            &mut seen_export_names,
-                        )?;
+                    } else if matches!(crossing.role(), Role::Entry) {
+                        if crossing.symbol().is_some() {
+                            record_export(
+                                crossing,
+                                &mut export_crossings,
+                                &mut seen_export_funcs,
+                                &mut seen_export_names,
+                            )?;
+                        } else {
+                            let adapter = foreign::adapter_name(crossing.name().as_str());
+                            let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
+                            if foreign_adapter_ids.insert(adapter_bits) {
+                                owned_crossings.push((adapter_bits, crossing));
+                            }
+                        }
                     }
                 }
             }
@@ -484,6 +494,7 @@ fn emit_program(
         for d in unit.declarations() {
             let decl = d.item().get();
             item_map.insert(d.id(), &decl);
+            decl_names.insert(d.id().to_bits(), d.name());
             match &decl {
                 Declaration::Static(st) => {
                     statics.insert(d.id().to_bits(), d.item());
@@ -494,13 +505,21 @@ fn emit_program(
                             if foreign_adapter_ids.insert(adapter_bits) {
                                 owned_crossings.push((adapter_bits, crossing));
                             }
-                        } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
-                            record_export(
-                                crossing,
-                                &mut export_crossings,
-                                &mut seen_export_funcs,
-                                &mut seen_export_names,
-                            )?;
+                        } else if matches!(crossing.role(), Role::Entry) {
+                            if crossing.symbol().is_some() {
+                                record_export(
+                                    crossing,
+                                    &mut export_crossings,
+                                    &mut seen_export_funcs,
+                                    &mut seen_export_names,
+                                )?;
+                            } else {
+                                let adapter = foreign::adapter_name(crossing.name().as_str());
+                                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
+                                if foreign_adapter_ids.insert(adapter_bits) {
+                                    owned_crossings.push((adapter_bits, crossing));
+                                }
+                            }
                         }
                     }
                 }
@@ -513,10 +532,30 @@ fn emit_program(
     }
 
     let mut foreign_adapters: HashMap<u64, &Crossing> = HashMap::new();
+    let mut entry_adapter_by_fn: HashMap<u64, ItemId> = HashMap::new();
     let mut ci: usize = 0;
     while ci < owned_crossings.len() {
         if let Some((bits, crossing)) = owned_crossings.get(ci) {
             foreign_adapters.insert(*bits, crossing);
+            if matches!(crossing.role(), Role::Entry) {
+                let adapter = foreign::adapter_name(crossing.name().as_str());
+                entry_adapter_by_fn.insert(
+                    crossing.function().to_bits(),
+                    object::foreign_id(adapter.as_str()),
+                );
+            }
+        }
+        ci = ci.wrapping_add(1);
+    }
+    ci = 0;
+    while ci < export_crossings.len() {
+        if let Some(crossing) = export_crossings.get(ci) {
+            let adapter = foreign::adapter_name(crossing.name().as_str());
+            let adapter_id = object::foreign_id(adapter.as_str());
+            let adapter_bits = adapter_id.to_bits();
+            foreign_adapter_ids.insert(adapter_bits);
+            foreign_adapters.insert(adapter_bits, crossing);
+            entry_adapter_by_fn.insert(crossing.function().to_bits(), adapter_id);
         }
         ci = ci.wrapping_add(1);
     }
@@ -530,7 +569,13 @@ fn emit_program(
                 let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
                 foreign_adapter_ids.insert(adapter_bits);
                 foreign_adapters.insert(adapter_bits, crossing);
-            } else if matches!(crossing.role(), Role::Entry) && crossing.symbol().is_some() {
+            } else if matches!(crossing.role(), Role::Entry) {
+                let adapter = foreign::adapter_name(crossing.name().as_str());
+                let adapter_id = object::foreign_id(adapter.as_str());
+                let adapter_bits = adapter_id.to_bits();
+                foreign_adapter_ids.insert(adapter_bits);
+                foreign_adapters.insert(adapter_bits, crossing);
+                entry_adapter_by_fn.insert(crossing.function().to_bits(), adapter_id);
                 if let Some(sym) = crossing.symbol() {
                     let fn_bits = crossing.function().to_bits();
                     let sym_str = String::from(sym.as_str());
@@ -713,6 +758,7 @@ fn emit_program(
     let mut data_items: Vec<(ItemKey, EncodedData)> = Vec::new();
     let mut bss_items: Vec<(ItemKey, u64, u64)> = Vec::new();
     let mut local_items: Vec<(ItemKey, u64, u64)> = Vec::new();
+    let mut c_fn_static_redirects: Vec<(ItemKey, ItemKey)> = Vec::new();
     let mut linux_start_idx: Option<usize> = None;
     let mut linux_spawn_idx: Option<usize> = None;
     let mut lib_init_idx: Option<usize> = None;
@@ -729,6 +775,15 @@ fn emit_program(
                 return Err(String::from("arm64: internal missing callee in interner"));
             };
             let Some(&pf) = funcs.get(&callee.id.to_bits()) else {
+                if let Some(&name) = decl_names.get(&callee.id.to_bits()) {
+                    if is_library && name.as_str().starts_with("global::") {
+                        return Err(format!(
+                            "error: `{}` is not defined in this library (the `std`/`heap` global allocator uses per-thread Rattle TLS, which is not yet supported in `--crate-type cdylib|staticlib`)",
+                            name.as_str()
+                        ));
+                    }
+                    return Err(format!("error: nothing defines `{}`", name.as_str()));
+                }
                 return Err(format!(
                     "arm64: missing MIR function id={}",
                     callee.id.to_bits()
@@ -794,19 +849,46 @@ fn emit_program(
             let decl = pd.get();
             if let Declaration::Static(st) = decl {
                 let enc = data::encode_static(&mut types, &st, &mut interner)?;
-                if is_library {
-                    enqueue_runtime_from_relocs(&mut interner, &enc);
-                }
-                if !enc.relocs.is_empty() {
-                    data_items.push((key, enc));
-                } else if enc.writable {
-                    if is_all_zero(&enc.bytes) {
-                        bss_items.push((key, enc.bytes.len() as u64, enc.align));
-                    } else {
-                        data_items.push((key, enc));
+                // Redirect `ExternFn` promoted constants (single descriptor relocation to a
+                // `Role::Entry` `extern "C" fn`) to the AAPCS64 C->Rattle trampoline in `.text`.
+                let mut redirected = false;
+                if enc.relocs.len() == 1 {
+                    if let Some(rel) = enc.relocs.get(0) {
+                        if rel.target.kind == KIND_DESCRIPTOR {
+                            if let Some(callee) = interner.callees.get(rel.target.id as usize) {
+                                if let Some(&adapter_id) =
+                                    entry_adapter_by_fn.get(&callee.id.to_bits())
+                                {
+                                    let fid = interner.intern_foreign(adapter_id);
+                                    c_fn_static_redirects.push((
+                                        key,
+                                        ItemKey {
+                                            kind: KIND_FOREIGN_ADAPTER,
+                                            id: fid,
+                                            extra: 0,
+                                        },
+                                    ));
+                                    redirected = true;
+                                }
+                            }
+                        }
                     }
-                } else {
-                    rodata_items.push((key, enc));
+                }
+                if !redirected {
+                    if is_library {
+                        enqueue_runtime_from_relocs(&mut interner, &enc);
+                    }
+                    if !enc.relocs.is_empty() {
+                        data_items.push((key, enc));
+                    } else if enc.writable {
+                        if is_all_zero(&enc.bytes) {
+                            bss_items.push((key, enc.bytes.len() as u64, enc.align));
+                        } else {
+                            data_items.push((key, enc));
+                        }
+                    } else {
+                        rodata_items.push((key, enc));
+                    }
                 }
             }
         } else if key.kind == KIND_LOCAL {
@@ -915,6 +997,31 @@ fn emit_program(
             let Some(&crossing) = foreign_adapters.get(&adapter_id.to_bits()) else {
                 return Err(String::from("arm64: internal missing foreign crossing"));
             };
+            if matches!(crossing.role(), Role::Entry) {
+                if !funcs.contains_key(&crossing.function().to_bits()) {
+                    return Err(format!(
+                        "error: callback function `{}` has no MIR body",
+                        crossing.name().as_str()
+                    ));
+                }
+                let cid = interner.intern_callee(crossing.function(), Vec::new());
+                let target_key = ItemKey {
+                    kind: KIND_FUNCTION,
+                    id: cid,
+                    extra: 0,
+                };
+                let buf = runtime::emit_export_trampoline(
+                    crossing,
+                    target_key,
+                    &mut types,
+                    is_linux,
+                    short_branches,
+                    relocatable,
+                )?;
+                enqueue_runtime_from_fixups(&mut interner, &buf);
+                code_items.push((key, buf));
+                continue;
+            }
             let Some(sym) = crossing.symbol() else {
                 return Err(format!(
                     "arm64: foreign function `{}` has no symbol",
@@ -1152,6 +1259,15 @@ fn emit_program(
         while i < local_items.len() {
             if let (Some(&(k, _, _)), Some(&rel)) = (local_items.get(i), locals_rel.get(i)) {
                 sec_map.insert(k, (SEC_BSS, locals_in_bss_start.wrapping_add(rel)));
+            }
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < c_fn_static_redirects.len() {
+            if let Some(&(skey, tkey)) = c_fn_static_redirects.get(i) {
+                if let Some(&loc) = sec_map.get(&tkey) {
+                    sec_map.insert(skey, loc);
+                }
             }
             i = i.wrapping_add(1);
         }
@@ -1458,6 +1574,15 @@ fn emit_program(
     while i < local_items.len() {
         if let (Some(&(k, _, _)), Some(&rel)) = (local_items.get(i), locals_rel.get(i)) {
             offsets.insert(k, layout.locals_start.wrapping_add(rel));
+        }
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < c_fn_static_redirects.len() {
+        if let Some(&(skey, tkey)) = c_fn_static_redirects.get(i) {
+            if let Some(&toff) = offsets.get(&tkey) {
+                offsets.insert(skey, toff);
+            }
         }
         i = i.wrapping_add(1);
     }
