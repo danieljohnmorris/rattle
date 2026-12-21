@@ -8,7 +8,7 @@
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
-use cli::arguments::{Arguments, CrateType, Target};
+use cli::arguments::{Arguments, Target};
 use cli::steps::{image_error, link_error};
 use cli::{disk, messages};
 use codegen::Unlinked;
@@ -60,11 +60,7 @@ pub fn write_executable(
         let list = axioms::list(verdict.imports(), logic_axioms);
         disk::note(list.trim_end())?;
         disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
-        let written = if matches!(arguments.crate_type, CrateType::Staticlib) {
-            disk::write(arguments.output, &image)
-        } else {
-            disk::write_executable_bytes(arguments.output, &image)
-        };
+        let written = disk::write_executable_bytes(arguments.output, &image);
         if let Err(message) = written {
             disk::remove_old(&disk::axioms_beside(arguments.output))?;
             return Err(message);

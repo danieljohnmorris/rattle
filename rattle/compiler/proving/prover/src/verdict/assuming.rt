@@ -184,7 +184,9 @@ fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
                 && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
                 && matches!(crossing.role(), Role::Entry)
             {
-                // Local `extern "C" fn` exports are library entrypoints, not foreign imports.
+                // Local `extern "C" fn` entrypoints cannot be trusted in a conditional verdict:
+                // foreign code in `--image` could call them without meeting their `requires`.
+                errors.push(Error::NoAxiom(it.name().clone(), text.clone()));
                 continue;
             }
             if linkage.is_some() && theorems.iter().any(|user| is_sliced_user(user, it.id())) {
